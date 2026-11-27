@@ -1,9 +1,10 @@
 // `# %pip install a b` / `# !pip install a` lines name packages outright
 // for the in-tab Python (pyodide-kernel.ts). Commented, so they are inert
-// under a real Python and survive a round trip through the file; the
-// notebook importer writes exactly this form when a notebook had a magic.
+// under a real Python and survive a round trip through the file. A
+// notebook's own `!pip install a` reads `#% !pip install a` here
+// (python/knuth/ipynb.py's prefix for a line that is not Python).
 
-const PIP_LINE = /^\s*#\s*[%!]\s*pip\s+install\s+(.+?)\s*$/;
+const PIP_LINE = /^\s*#%?\s*[%!]\s*pip\s+install\s+(.+?)\s*$/;
 
 export function pipDirectives(code: string): string[] {
   const names: string[] = [];

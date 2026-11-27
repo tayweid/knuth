@@ -36,7 +36,8 @@ export interface Artifacts {
 }
 
 export interface ConvertResult {
-  /** Percent-format document text, when conversion succeeded. */
+  /** What was asked for, when conversion succeeded: percent-format
+   *  document text, or (toNotebook) the notebook's JSON. */
   text?: string;
   /** What made the input not a notebook, when it failed. */
   error?: string;
@@ -54,8 +55,9 @@ export interface WorkbookSheet {
   truncated: boolean;
 }
 
-/** A document the engine read by path (APP.md). An .ipynb arrives
- *  converted and `unsaved`, under a sibling .py path it has not written.
+/** A document the engine read by path (APP.md). An .ipynb arrives as
+ *  its cells in percent text under its own path, and a save of that text
+ *  is written back into the notebook (python/knuth/ipynb.py).
  *  An .xlsx arrives as one sheet's CSV text under its own path, with
  *  `workbook` saying which: the page shows it and never writes it. */
 export interface DocumentResult {
@@ -64,8 +66,6 @@ export interface DocumentResult {
   text?: string;
   /** Milliseconds since the epoch; null for a document not on disk. */
   modified?: number | null;
-  unsaved?: boolean;
-  commented?: number;
   workbook?: WorkbookSheet;
   error?: string;
 }

@@ -45,7 +45,7 @@
   },
   "documentTypes": [
     { "name": "Python cell document", "role": "Editor", "rank": "Alternate", "contentTypes": ["public.python-script"], "extensions": ["py"] },
-    { "name": "Jupyter notebook", "role": "Viewer", "rank": "Alternate", "extensions": ["ipynb"] },
+    { "name": "Jupyter notebook", "role": "Editor", "rank": "Alternate", "extensions": ["ipynb"] },
     { "name": "Excel workbook", "role": "Viewer", "rank": "Alternate", "extensions": ["xlsx", "xlsm"] },
     {
       "name": "Source code",
@@ -68,8 +68,9 @@
   ],
   "defaultFor": {
     "name": "code",
-    "//": "Knuth › Make Knuth the Default Editor… (shell 0.2.14): \"Source code\" above less the prose and data other apps keep on Taylor's Mac (txt text md markdown qmd rmd rst org adoc log typ: Plass and TextEdit; html htm svg xml: the browsers). csv and tsv are Knuth's, its grid (Taylor, 2026-10-16). .ts is also the system's MPEG-2 video, so Knuth takes that type too. macOS 26.4+ confirms each type it changes in a prompt of its own; only those another app opens are changed.",
+    "//": "Knuth › Make Knuth the Default Editor… (shell 0.2.14): \"Source code\" above less the prose and data other apps keep on Taylor's Mac (txt text md markdown qmd rmd rst org adoc log typ: Plass and TextEdit; html htm svg xml: the browsers). csv and tsv are Knuth's, its grid (Taylor, 2026-10-16), and ipynb, a notebook edited in place (Taylor, 2026-11-27). .ts is also the system's MPEG-2 video, so Knuth takes that type too. macOS 26.4+ confirms each type it changes in a prompt of its own; only those another app opens are changed.",
     "extensions": [
+      "ipynb",
       "tex", "sty", "cls", "bib", "diff", "patch", "json", "jsonl", "jsonc", "yaml", "yml",
       "toml", "ini", "cfg", "conf", "properties", "env", "csv", "tsv", "sql", "graphql", "proto", "css",
       "scss", "sass", "less", "js", "mjs", "cjs", "jsx", "ts", "tsx", "vue", "svelte", "php",

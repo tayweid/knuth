@@ -51,7 +51,7 @@ import uuid
 import websockets
 
 from . import env, files, state, web
-from .ipynb import notebook_to_document
+from .ipynb import document_to_notebook, is_notebook, notebook_to_document
 from .percent import serialize_document
 from .limits import (
     HANDSHAKE_TIMEOUT_SECONDS,
@@ -261,6 +261,10 @@ def _validate_request(msg):
     elif kind == "convert":
         if not isinstance(msg.get("text"), str):
             return "convert text must be a string"
+        if msg.get("to", "text") not in {"text", "notebook"}:
+            return "convert to must be text or notebook"
+        if msg.get("base") is not None and not isinstance(msg["base"], str):
+            return "convert base must be a string"
     elif kind == "complete":
         if not isinstance(msg.get("code"), str) or len(msg["code"].encode("utf-8")) > MAX_CODE_BYTES:
             return "complete code must be a string within the code limit"
@@ -331,12 +335,21 @@ def _file_response(msg):
 
 
 def _convert_response(msg):
-    """Answer a convert request: .ipynb JSON in, percent-format text out.
+    """Answer a convert request: .ipynb JSON in, percent-format text out,
+    or with `to: "notebook"` the other way, merged into `base` (the
+    notebook's current JSON) when there is one. For a page that holds a
+    notebook by a browser file handle; by path, files.py does both.
 
-    The notebook importer is pure text transformation (ipynb.py), so the
+    The translation is pure text transformation (ipynb.py), so the
     server answers directly — the kernel is never involved, and the one
     converter stays the Python one.
     """
+    if msg.get("to") == "notebook":
+        return {
+            "type": "converted",
+            "id": msg["id"],
+            "text": document_to_notebook(msg["text"], msg.get("base")),
+        }
     try:
         doc, commented = notebook_to_document(msg["text"])
     except ValueError as error:
@@ -453,6 +466,14 @@ async def serve(
         it keeps the packages installed so far. `unsaved_text` is an unsaved
         document's own: when it has a header the scratch starts from it, so
         a document restored after a relaunch gets its packages back."""
+        if document and is_notebook(document):
+            # uv reads a header from a script, and a notebook's is in its
+            # first cell: the session's scratch file stands in, started
+            # from the notebook's own header, and what uv adds there the
+            # page carries back into the notebook as it does for an
+            # unsaved document. Never the notebook itself: uv would write
+            # a header over its JSON.
+            unsaved_text, document = files.document_text(document), None
         if document:
             text = env._read(document)
             if text is not None and env.find_header(text) is not None:

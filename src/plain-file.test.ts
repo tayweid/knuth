@@ -57,7 +57,10 @@ assert.equal(source.contentTypes, undefined, 'claimed by extension: a content-ty
 assert.deepEqual(source.extensions.map((ext: string) => `.${ext}`), TEXT_EXTENSIONS);
 
 // The app menu's Make Knuth the Default Editor… (shell 0.2.14) covers
-// names Knuth claims, never one it does not.
-for (const ext of config.defaultFor.extensions) assert.ok(listed.has(`.${ext}`), ext);
+// names Knuth claims, never one it does not: the plain files' list, and
+// notebooks, which have a document type of their own.
+const notebooks = config.documentTypes.find((type: { name: string }) => type.name === 'Jupyter notebook');
+assert.equal(notebooks.role, 'Editor', 'a notebook is written back into itself (python/knuth/ipynb.py)');
+for (const ext of config.defaultFor.extensions) assert.ok(listed.has(`.${ext}`) || notebooks.extensions.includes(ext), ext);
 
 console.log('plain-file: ok');

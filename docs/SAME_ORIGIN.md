@@ -306,7 +306,7 @@ same `handle_request` dispatcher, so a run, a namespace snapshot, a table
 window, and every limit are the same code in both backends. `kernel.py`'s
 subprocess loop was refactored to expose that function; nothing about its
 behaviour changed. The notebook converter rides along the same way (`ipynb.py`
-and `percent.py` load into the tab), so Open on an `.ipynb` works in the
+and `percent.py` load into the tab), so an `.ipynb` opens, and saves back into itself, in the
 preview too. Anything that diverges between the two backends would be a way
 for them to disagree, so almost nothing does.
 
@@ -335,8 +335,8 @@ produce. They are not written back into the header: the tab reads a
 header and never writes one (APP.md), so reproduction stays the engine's
 job, where uv owns the header. A `# %pip install name` or `# !pip install name` line names a
 package outright, for the cases where import name and package name differ
-(`import slugify` ← `python-slugify`); it is exactly the commented form the
-notebook importer leaves behind, so a notebook's `!pip install seaborn`
+(`import slugify` ← `python-slugify`); a notebook's own `!pip install seaborn`
+reads `#% !pip install seaborn` in the document and counts the same, so it
 keeps working here and stays inert under a real Python. Compiled packages
 nobody has built for WebAssembly (polars, duckdb, pyarrow, numba) are the
 wall: the cell gets micropip's own reason on stderr and then the plain

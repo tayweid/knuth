@@ -24,7 +24,7 @@ import { DocumentView } from './document-view.ts';
 import { plainGrammarFor } from './plain-file.ts';
 import { delimiterFor } from './format/csv.ts';
 import { serializeDocument, type KnuthDocument } from './format/percent.ts';
-import { DEFAULT_DOC_NAME, FileManager, basename, dirname, isWorkbook } from './file-manager.ts';
+import { DEFAULT_DOC_NAME, FileManager, basename, dirname, isCellDocument, isNotebook, isWorkbook } from './file-manager.ts';
 import { Session } from './session.ts';
 import { attachScrollRail } from './scroll-rail.ts';
 import { cellMarks } from './rail-marks.ts';
@@ -811,13 +811,20 @@ window.addEventListener('drop', (event) => {
   event.preventDefault();
 });
 
-/** .ipynb → percent text through the one converter, waiting briefly for a
- *  kernel that is still connecting (a launch converts at boot). */
-async function convertWhenReady(text: string): Promise<ConvertResult | null> {
+/** A notebook's translation through the one converter (ipynb.py), waiting
+ *  briefly for a kernel that is still connecting (a launch reads at boot). */
+async function whenReady(): Promise<void> {
   for (let waited = 0; !kernel.isReady && waited < 8000; waited += 100) {
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
-  return kernel.convert(text);
+}
+async function notebookText(raw: string): Promise<ConvertResult | null> {
+  await whenReady();
+  return kernel.convert(raw);
+}
+async function notebookJson(text: string, base: string | null): Promise<ConvertResult | null> {
+  await whenReady();
+  return kernel.toNotebook(text, base);
 }
 
 interface ShellFile {
@@ -834,35 +841,43 @@ async function shellOpen(path: string): Promise<DocumentResult | null> {
   if (reply.error || typeof reply.text !== 'string') {
     return { error: reply.error ?? 'the file could not be read' };
   }
-  if (!/\.ipynb$/i.test(path)) {
-    return {
-      path: reply.path ?? path,
-      name: reply.name ?? basename(path),
-      text: reply.text,
-      modified: reply.modified ?? null,
-    };
+  let text = reply.text;
+  if (isNotebook(path)) {
+    // A notebook's cells as percent text under its own path, exactly as
+    // the engine reads one (files.py); shellSave writes them back.
+    const converted = await notebookText(text);
+    if (!converted) return { error: 'a notebook needs Python, which is still loading' };
+    if (typeof converted.text !== 'string') return { error: converted.error ?? 'it is not a notebook' };
+    text = converted.text;
   }
-  // A notebook converts in the tab and arrives unsaved under a sibling .py,
-  // exactly as it does from the engine.
-  const converted = await convertWhenReady(reply.text);
-  if (!converted) return { error: 'importing a notebook needs Python, which is still loading' };
-  if (typeof converted.text !== 'string') return { error: converted.error ?? 'no conversion result' };
-  const target = path.replace(/\.ipynb$/i, '.py');
   return {
-    path: target,
-    name: basename(target),
-    text: converted.text,
-    modified: null,
-    unsaved: true,
-    commented: converted.commented,
+    path: reply.path ?? path,
+    name: reply.name ?? basename(path),
+    text,
+    modified: reply.modified ?? null,
   };
+}
+
+/** The shell's write, a notebook's text merged into the JSON its file
+ *  holds now (as files.py's save does). */
+async function shellSave(path: string, text: string): Promise<SavedResult | null> {
+  if (isNotebook(path)) {
+    const now = await askShell<ShellFile>({ type: 'read', path });
+    const made = await notebookJson(text, now && !now.error && typeof now.text === 'string' ? now.text : null);
+    if (!made) return null; // Python is still loading: the next change retries
+    if (typeof made.text !== 'string') return { error: made.error ?? 'the notebook could not be written' };
+    text = made.text;
+  }
+  return askShell<SavedResult>({ type: 'write', path, text });
 }
 
 /** An Excel workbook opens through the engine, which alone reads one
  *  (python/knuth/workbook.py; the shell reads text), waiting as a launch's
  *  open does for an engine still connecting or building its environment.
- *  `sheet` names which; the reply says which it is and lists the rest. */
-async function openWorkbook(path: string, sheet?: string): Promise<DocumentResult | null> {
+ *  `sheet` names which; the reply says which it is and lists the rest.
+ *  A notebook opens the same way: the engine reads its file whole, with
+ *  outputs too large for a frame from the page (python/knuth/ipynb.py). */
+async function openByEngine(path: string, sheet?: string): Promise<DocumentResult | null> {
   for (let waited = 0; !kernel.isReady && (waited < 8000 || environmentSyncing); waited += 100) {
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
@@ -877,13 +892,20 @@ const files = filesViaShell
         isWorkbook(path)
           ? { error: "an Excel workbook opens with uv's Python (Knuth › Choose Python…), not Pyodide's" }
           : shellOpen(path),
-      save: (path: string, text: string) => askShell<SavedResult>({ type: 'write', path, text }),
+      save: shellSave,
       stat: (path: string) => askShell<StatResult>({ type: 'stat', path }),
-      rename: (path: string, name: string) => askShell<RenamedResult>({ type: 'rename', path, name }),
+      rename: async (path: string, name: string): Promise<RenamedResult | null> =>
+        // The shell moves a file as it is; the engine's rename rewrites
+        // one whose new name makes it a notebook, or stops it being one.
+        isNotebook(path) !== isNotebook(name)
+          ? { error: "a notebook changes to or from .ipynb with uv's Python (Knuth › Choose Python…), not Pyodide's" }
+          : askShell<RenamedResult>({ type: 'rename', path, name }),
     }
   : {
       open: (path: string, sheet?: string) =>
-        isWorkbook(path) ? openWorkbook(path, sheet) : opensViaShell ? shellOpen(path) : kernel.openPath(path),
+        isWorkbook(path) || isNotebook(path)
+          ? openByEngine(path, sheet)
+          : opensViaShell ? shellOpen(path) : kernel.openPath(path),
       save: (path: string, text: string) => kernel.savePath(path, text),
       stat: (path: string) => kernel.statPath(path),
       rename: (path: string, name: string) => kernel.renamePath(path, name),
@@ -1274,10 +1296,10 @@ let restoring = true;
 
 /** The document on screen, in the view its name calls for. */
 function showDocument(doc: KnuthDocument) {
-  // A non-.py file is a plain text file: pin it to the source editor
-  // (the cell workbench is for Python cell documents).
+  // Anything but a .py or a notebook is a plain text file: pin it to
+  // the source editor (the cell workbench is for Python cell documents).
   const name = fileManager?.name ?? DEFAULT_DOC_NAME;
-  docView.setPlain(!/\.py$/i.test(name), plainGrammarFor(name));
+  docView.setPlain(!isCellDocument(name), plainGrammarFor(name));
   // A .csv/.tsv opens as a grid of cells, with the source editor a
   // toggle away; a workbook's sheet as a read-only grid, its sheets as
   // tabs (the engine's CSV reading of the sheet on screen).
@@ -1312,7 +1334,8 @@ fileManager = new FileManager({
   message: toast,
   getFigures: () => docView.collectFigures(),
   setFigures: (figures) => docView.restoreFigures(figures),
-  convert: convertWhenReady,
+  notebookText,
+  notebookJson,
   showDoc: showDocument,
   onSaveBlocked: () => {
     toast(`Allow saving to ${fileManager.name}?`, {
@@ -1494,7 +1517,7 @@ $('file-name').addEventListener('click', () => {
   label.textContent = '';
   label.append(input);
   input.focus();
-  input.setSelectionRange(0, input.value.replace(/\.py$/i, '').length);
+  input.setSelectionRange(0, input.value.replace(/\.(py|ipynb)$/i, '').length);
   let done = false;
   const finish = async (commit: boolean) => {
     if (done) return;
@@ -1519,10 +1542,7 @@ window.launchQueue?.setConsumer((params) => {
     // The folder offer rides the shared onOpened hook (a launched file
     // handle can't reach its parent; the picker startIn points there).
     const handle = file as FileSystemFileHandle;
-    const opened = /\.ipynb$/i.test(handle.name)
-      ? handle.getFile().then((f) => fileManager.importNotebook(f))
-      : fileManager.loadHandle(handle);
-    void opened.catch((e) => {
+    void fileManager.loadHandle(handle).catch((e) => {
       console.warn('Launched file failed to open', e);
       toast('Could not open the launched file — try again');
     });

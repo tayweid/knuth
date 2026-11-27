@@ -177,6 +177,11 @@ environments off for the tests that predate them. An unsaved document's
 text goes with the attach and each restart, so a scratch environment
 starts from its header: after a relaunch, an unsaved document that had
 installed packages has them again.
+A notebook's session is a scratch one too,
+always (2026-11-27): its header is its hidden first cell, which uv does
+not read from an `.ipynb` Knuth would trust it to rewrite, so the scratch
+file starts from the notebook's own header and what uv adds there reaches
+the notebook the way it reaches any file, as an edit autosave writes.
 
 DECIDED: **What a cell imports is listed, right after it runs.** A package
 that arrives with another (pandas with seaborn) imports without failing,

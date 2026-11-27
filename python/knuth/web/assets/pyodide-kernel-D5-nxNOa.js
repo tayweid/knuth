@@ -1,4 +1,4 @@
-import{c as e,i as t}from"./index-CpTI_kWC.js";var n=/^\s*#\s*[%!]\s*pip\s+install\s+(.+?)\s*$/;function r(e){let t=[];for(let r of e.split(`
+import{c as e,i as t}from"./index-qPfdz903.js";var n=/^\s*#%?\s*[%!]\s*pip\s+install\s+(.+?)\s*$/;function r(e){let t=[];for(let r of e.split(`
 `)){let e=n.exec(r);if(e)for(let n of e[1].split(/\s+/))n&&!n.startsWith(`-`)&&!t.includes(n)&&t.push(n)}return t}var i=`from .session import Session
 
 __all__ = ["Session"]
@@ -921,36 +921,75 @@ def ensure_tools():
     except (OSError, subprocess.SubprocessError):
         return False
     return result.returncode == 0
-`,l=`"""Import Jupyter notebooks: .ipynb in, percent-format .py out.
+`,l=`"""Jupyter notebooks as documents: .ipynb read as percent text, and written back.
 
-One-way by design (DESIGN.md: the document is a plain .py file), and
-implemented once, in Python — the app converts through the server's
-\`convert\` request (server.py) rather than growing a second converter
-in TypeScript.
+The page edits one thing, percent-format text (percent.py). A notebook is
+that text in another container, so it is translated at the file's edge and
+nowhere else: \`notebook_text\` when a notebook is read, \`document_to_notebook\`
+when it is written. Implemented once, here, in Python; the engine calls it
+for a path (files.py), and a page with no engine path calls it through the
+\`convert\` request (server.py) or its in-tab copy (pyodide-kernel.ts).
 
-The mapping (decided 2026-08-19):
-- code cell -> program cell; magic and shell-escape lines (%..., !...)
-  are commented out — they are not Python and would error under a real
-  kernel — and any line that would read as a cell marker is prefixed so
-  one notebook cell can never explode into several.
-- markdown cell -> text cell with the canonical "# " prose prefix.
-- raw cell -> program cell, fully commented out (preserved, not Python).
-- outputs and execution counts are dropped: receipts are things Knuth
-  itself reproduced, and \`knuth run\` regenerates them.
+Reading (a notebook cell -> a percent cell):
+- code -> program cell. A line that is not Python (a magic or shell escape,
+  \`%...\` / \`!...\`, in a cell that does not parse as Python) is commented
+  with the "#% " prefix, as is any line the percent parser would take for
+  a cell marker or an output line. Writing strips the prefix again, so a
+  notebook's \`%matplotlib inline\` is inert in Knuth and intact in Jupyter.
+- markdown -> text cell with the canonical "# " prose prefix.
+- raw -> a "# %% [raw]" program cell, every line commented.
+- a first code cell holding a PEP 723 block (\`# /// script\`, where uv and
+  juv keep a notebook's packages) -> the document's preamble.
+- text outputs (streams, a result's text/plain, an error's name) -> the
+  cell's "#->" output lines.
+
+Writing merges into the notebook already on disk rather than replacing it:
+cells are matched to the ones they came from, and a matched cell keeps its
+id, its metadata, and, while its output lines still say what its outputs
+do, its outputs (images included) and execution count. A cell whose source
+is unchanged keeps its source bytes too, so saving a notebook nobody
+touched changes nothing in it. A cell Knuth ran since gets its output
+lines as one stdout stream. A scratch cell is a raw cell (Jupyter does not
+run it either) that remembers its marker in \`metadata.knuth.marker\`, as
+does any cell whose marker says more than its kind.
 """
 
+from difflib import SequenceMatcher
 from pathlib import Path
+import ast
 import json
+import re
+import uuid
 
 from . import env
-from .percent import MARKER, Cell, Document, serialize_document
+from .percent import (
+    MARKER,
+    OUTPUT_PREFIX,
+    Cell,
+    Document,
+    parse_document,
+    scratch_code,
+    serialize_document,
+    set_output,
+    set_scratch_code,
+)
 
 MAGIC_PREFIXES = ("%", "!")
+# A line kept out of Python's sight in the document and restored on write.
+ESCAPE = "#% "
+MARKERS = {"code": "# %%", "markdown": "# %% [markdown]", "raw": "# %% [raw]"}
+# What a new notebook cell is hidden with when it only lists packages (juv).
+HIDDEN = {"jupyter": {"source_hidden": True}}
+# Output lines are a receipt, not a log: the same bound \`knuth run\` keeps.
+MAX_OUTPUT_LINES = 40
+_ANSI = re.compile(r"\\x1b\\[[0-9;]*[A-Za-z]")
 
 
-def _safe(line):
-    """Never emit a line the percent parser would read as a cell marker."""
-    return "# " + line if MARKER.match(line) else line
+def is_notebook(path):
+    return str(path).lower().endswith(".ipynb")
+
+
+# --- one cell, read ---------------------------------------------------------
 
 
 def _source_lines(cell):
@@ -959,7 +998,171 @@ def _source_lines(cell):
         source = "".join(part for part in source if isinstance(part, str))
     if not isinstance(source, str):
         source = ""
-    return source.splitlines()
+    lines = source.splitlines()
+    while lines and not lines[-1].strip():
+        lines.pop()
+    return lines
+
+
+def _is_python(lines):
+    try:
+        ast.parse("\\n".join(lines))
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return False
+    return True
+
+
+def _needs_escape(line):
+    return bool(MARKER.match(line)) or line.startswith(("#%", OUTPUT_PREFIX))
+
+
+def _code_lines(lines):
+    """(lines as the document holds them, how many were commented out)."""
+    magics = not _is_python(lines)
+    out, commented = [], 0
+    for line in lines:
+        if (magics and line.lstrip().startswith(MAGIC_PREFIXES)) or _needs_escape(line):
+            out.append(ESCAPE + line)
+            commented += 1
+        else:
+            out.append(line)
+    return out, commented
+
+
+def _uncode_lines(lines):
+    return [line[len(ESCAPE):] if line.startswith(ESCAPE) else line for line in lines]
+
+
+def _prose_lines(lines):
+    out = []
+    for line in lines:
+        # "# %%…" would open a cell; a backslash reads the same in markdown.
+        if line.startswith("%%"):
+            line = "\\\\" + line
+        out.append("# " + line if line else "#")
+    return out
+
+
+def _unprose_lines(lines):
+    out = []
+    for line in lines:
+        if line == "#":
+            out.append("")
+        elif line.startswith("# "):
+            out.append(line[2:])
+        else:
+            out.append(line[1:] if line.startswith("#") else line)
+    return out
+
+
+def _text(value):
+    if isinstance(value, list):
+        return "".join(part for part in value if isinstance(part, str))
+    return value if isinstance(value, str) else ""
+
+
+def _receipt(outputs):
+    """A code cell's outputs as the text of its output lines, or None."""
+    parts = []
+    for output in outputs if isinstance(outputs, list) else []:
+        if not isinstance(output, dict):
+            continue
+        kind = output.get("output_type")
+        if kind == "stream":
+            parts.append(_text(output.get("text")))
+        elif kind == "execute_result":
+            data = output.get("data")
+            parts.append(_text(data.get("text/plain")) if isinstance(data, dict) else "")
+        elif kind == "error":
+            parts.append(f"{_text(output.get('ename'))}: {_text(output.get('evalue'))}")
+    text = ""
+    for part in parts:
+        if text and part and not text.endswith("\\n"):
+            text += "\\n"
+        text += part
+    return _trim(_ANSI.sub("", text))
+
+
+def _trim(text):
+    if text is None:
+        return None
+    lines = text.rstrip("\\n").split("\\n")
+    if len(lines) > MAX_OUTPUT_LINES:
+        lines = [*lines[:MAX_OUTPUT_LINES], f"… (+{len(lines) - MAX_OUTPUT_LINES} more lines)"]
+    return "\\n".join(lines) or None
+
+
+def _knuth_marker(raw, kinds):
+    """The marker a cell remembers, when it still says one of \`kinds\`."""
+    metadata = raw.get("metadata")
+    knuth = metadata.get("knuth") if isinstance(metadata, dict) else None
+    marker = knuth.get("marker") if isinstance(knuth, dict) else None
+    if not isinstance(marker, str) or "\\n" in marker:
+        return None
+    match = MARKER.match(marker)
+    if not match:
+        return None
+    rest = match.group(1).strip()
+    kind = "text" if rest.startswith("[markdown]") else "scratch" if rest == "scratch" else (
+        "raw" if rest.startswith("[raw]") else "program"
+    )
+    return marker if kind in kinds else None
+
+
+def _read_cell(raw):
+    """One notebook cell as (percent Cell without separators, receipt text,
+    lines commented out). Raises ValueError for an unknown cell."""
+    if not isinstance(raw, dict):
+        raise ValueError("malformed notebook cell")
+    kind = raw.get("cell_type")
+    lines = _source_lines(raw)
+    if kind == "code":
+        source, commented = _code_lines(lines)
+        marker = _knuth_marker(raw, {"program"}) or MARKERS["code"]
+        return Cell("program", marker, source), _receipt(raw.get("outputs")), commented
+    if kind == "markdown":
+        marker = _knuth_marker(raw, {"text"}) or MARKERS["markdown"]
+        return Cell("text", marker, _prose_lines(lines)), None, 0
+    if kind == "raw":
+        scratch = _knuth_marker(raw, {"scratch"})
+        if scratch:
+            cell = Cell("scratch", scratch)
+            set_scratch_code(cell, "\\n".join(lines))
+            return cell, None, 0
+        marker = _knuth_marker(raw, {"raw"}) or MARKERS["raw"]
+        return Cell("program", marker, _prose_lines(lines)), None, len(lines)
+    raise ValueError(f"unknown cell type {kind!r}")
+
+
+def _is_header_cell(raw):
+    """A first code cell that is the notebook's PEP 723 block."""
+    if not isinstance(raw, dict) or raw.get("cell_type") != "code":
+        return False
+    lines = _source_lines(raw)
+    return bool(lines) and lines[0] == env.HEADER_OPEN and env.find_header("\\n".join(lines)) is not None
+
+
+def _key(cell):
+    """What makes two cells the same cell's text, blank edges aside."""
+    lines = list(cell.source)
+    while lines and not lines[-1].strip():
+        lines.pop()
+    return (cell.marker, tuple(lines))
+
+
+# --- a notebook, read -------------------------------------------------------
+
+
+def _load(text):
+    try:
+        data = json.loads(text)
+    except ValueError:
+        raise ValueError("not a notebook (invalid JSON)") from None
+    if not isinstance(data, dict) or not isinstance(data.get("cells"), list):
+        raise ValueError("not a notebook (no cells list)")
+    if data.get("nbformat") != 4:
+        raise ValueError(f"unsupported nbformat {data.get('nbformat')!r} (4 required)")
+    return data
 
 
 def notebook_to_document(text):
@@ -969,49 +1172,217 @@ def notebook_to_document(text):
     had to be commented out. Raises ValueError for anything that is not
     an nbformat-4 notebook.
     """
-    try:
-        data = json.loads(text)
-    except ValueError:
-        raise ValueError("not a notebook (invalid JSON)") from None
-    if not isinstance(data, dict) or not isinstance(data.get("cells"), list):
-        raise ValueError("not a notebook (no cells list)")
-    if data.get("nbformat") != 4:
-        raise ValueError(f"unsupported nbformat {data.get('nbformat')!r} (4 required)")
-
+    data = _load(text)
     doc = Document(trailing_newline=True)
     commented = 0
-    for raw in data["cells"]:
-        if not isinstance(raw, dict):
-            raise ValueError("malformed notebook cell")
-        kind = raw.get("cell_type")
-        lines = _source_lines(raw)
-        if kind == "code":
-            source = []
-            for line in lines:
-                if line.lstrip().startswith(MAGIC_PREFIXES):
-                    source.append(_safe("# " + line))
-                    commented += 1
-                else:
-                    before = line
-                    line = _safe(line)
-                    commented += line is not before
-                    source.append(line)
-            cell = Cell("program", "# %%", source)
-        elif kind == "markdown":
-            source = [_safe("# " + line) if line else "#" for line in lines]
-            cell = Cell("text", "# %% [markdown]", source)
-        elif kind == "raw":
-            source = [_safe("# " + line) if line else "#" for line in lines]
-            commented += len(lines)
-            cell = Cell("program", "# %%", source)
-        else:
-            raise ValueError(f"unknown cell type {kind!r}")
+    cells = data["cells"]
+    if cells and _is_header_cell(cells[0]):
+        doc.preamble = [*_source_lines(cells[0]), ""]
+        cells = cells[1:]
+    receipts = []
+    for raw in cells:
+        cell, receipt, count = _read_cell(raw)
+        commented += count
         doc.cells.append(cell)
+        receipts.append(receipt)
+    if not doc.cells:
+        # An empty notebook is one empty cell to type in.
+        doc.cells.append(Cell("program", MARKERS["code"]))
+        receipts.append(None)
 
-    # Blank separator lines between cells, the percent-file convention.
+    # Blank separator lines between cells, the percent-file convention,
+    # below a cell's output lines when it has them.
     for cell in doc.cells[:-1]:
         cell.source.append("")
+    for cell, receipt in zip(doc.cells, receipts):
+        if receipt is not None:
+            set_output(cell, receipt)
     return doc, commented
+
+
+def notebook_text(text):
+    """A notebook as the document text the page edits."""
+    return serialize_document(notebook_to_document(text)[0])
+
+
+# --- a notebook, written ----------------------------------------------------
+
+
+def _output_text(cell):
+    if not cell.output:
+        return None
+    lines = []
+    for line in cell.output:
+        rest = line[len(OUTPUT_PREFIX):]
+        lines.append(rest[1:] if rest.startswith(" ") else rest)
+    return "\\n".join(lines).rstrip("\\n") or None
+
+
+def _write_cell(cell):
+    """A percent cell as (notebook cell type, source lines, marker to
+    remember or None)."""
+    marker, lines = _key(cell)
+    match = MARKER.match(marker)
+    rest = match.group(1).strip() if match else ""
+    if cell.kind == "text":
+        kind, source = "markdown", _unprose_lines(lines)
+    elif cell.kind == "scratch":
+        scratch = Cell("scratch", marker, list(lines))
+        kind, source = "raw", (scratch_code(scratch).split("\\n") if lines else [])
+    elif rest.startswith("[raw]"):
+        kind, source = "raw", _unprose_lines(lines)
+    else:
+        kind, source = "code", _uncode_lines(lines)
+    plain = marker == MARKERS[kind] and cell.kind != "scratch"
+    return kind, source, None if plain else marker
+
+
+def _source(lines, like=None):
+    """Lines as a notebook stores them: one string per line, newline kept
+    on all but the last (or one string, when the cell it replaces was)."""
+    if isinstance(like, str):
+        return "\\n".join(lines)
+    return [line + "\\n" for line in lines[:-1]] + lines[-1:]
+
+
+def _with_marker(metadata, marker):
+    """Cell metadata remembering \`marker\`, or forgetting one (None)."""
+    metadata = dict(metadata) if isinstance(metadata, dict) else {}
+    knuth = dict(metadata["knuth"]) if isinstance(metadata.get("knuth"), dict) else {}
+    if marker is None:
+        knuth.pop("marker", None)
+    else:
+        knuth["marker"] = marker
+    if knuth:
+        metadata["knuth"] = knuth
+    else:
+        metadata.pop("knuth", None)
+    return metadata
+
+
+def _new_id(taken):
+    while True:
+        cell_id = uuid.uuid4().hex[:8]
+        if cell_id not in taken:
+            taken.add(cell_id)
+            return cell_id
+
+
+def _empty_notebook():
+    return {
+        "cells": [],
+        "metadata": {
+            "kernelspec": {"display_name": "Python 3", "language": "python", "name": "python3"},
+            "language_info": {"name": "python"},
+        },
+        "nbformat": 4,
+        "nbformat_minor": 5,
+    }
+
+
+def _pairs(old_keys, new_keys):
+    """{new index: old index}: the cell each written cell came from. Equal
+    cells pair; within a changed run, cells pair in order (an edited cell
+    is still its cell)."""
+    pairs = {}
+    matcher = SequenceMatcher(None, old_keys, new_keys, autojunk=False)
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag in {"equal", "replace"}:
+            for offset in range(min(i2 - i1, j2 - j1)):
+                pairs[j1 + offset] = i1 + offset
+    return pairs
+
+
+def document_to_notebook(text, base=None):
+    """Document text as .ipynb JSON, merged into \`base\` (the notebook's
+    current JSON) when that is a notebook; a new notebook otherwise."""
+    doc = parse_document(text)
+    try:
+        data = _load(base) if isinstance(base, str) else None
+    except ValueError:
+        data = None
+    fresh = data is None
+    if fresh:
+        data = _empty_notebook()
+    old = [cell for cell in data["cells"] if isinstance(cell, dict)]
+    minor = data.get("nbformat_minor")
+    with_ids = isinstance(minor, int) and minor >= 5
+    taken = {cell.get("id") for cell in old}
+
+    # What is on disk, read the way the page read it.
+    old_cells, old_receipts = [], []
+    for index, raw in enumerate(old):
+        if index == 0 and _is_header_cell(raw):
+            cell, receipt = Cell("preamble", "", _source_lines(raw)), None
+        else:
+            try:
+                cell, receipt, _ = _read_cell(raw)
+            except ValueError:
+                cell, receipt = Cell("unknown", repr(index)), None
+        old_cells.append(cell)
+        old_receipts.append(receipt)
+
+    new_cells = list(doc.cells)
+    preamble = list(doc.preamble)
+    while preamble and not preamble[0].strip():
+        preamble.pop(0)
+    if any(line.strip() for line in preamble):
+        new_cells.insert(0, Cell("preamble", "", preamble))
+
+    pairs = _pairs([_key(c) for c in old_cells], [_key(c) for c in new_cells])
+    written = []
+    for index, cell in enumerate(new_cells):
+        if cell.kind == "preamble":
+            kind, source, marker = "code", list(_key(cell)[1]), None
+        else:
+            kind, source, marker = _write_cell(cell)
+        before = pairs.get(index)
+        raw = old[before] if before is not None else None
+        if raw is not None and (raw.get("cell_type") != kind or (old_cells[before].kind == "preamble") != (cell.kind == "preamble")):
+            raw = None
+        if raw is None:
+            out = {"cell_type": kind}
+            if kind == "code":
+                out["execution_count"] = None
+            if with_ids:
+                out["id"] = _new_id(taken)
+            # A cell that only lists packages stays out of a reader's way.
+            listing = cell.kind == "preamble" and env.find_header("\\n".join(source)) is not None
+            out["metadata"] = dict(HIDDEN) if listing else _with_marker({}, marker)
+            if kind == "code":
+                out["outputs"] = []
+            out["source"] = _source(source)
+            before_receipt = None
+        else:
+            out = dict(raw)
+            if _key(old_cells[before]) != _key(cell):
+                out["source"] = _source(source, raw.get("source"))
+            metadata = raw.get("metadata") if isinstance(raw.get("metadata"), dict) else {}
+            if cell.kind != "preamble" and _with_marker(metadata, marker) != metadata:
+                out["metadata"] = _with_marker(metadata, marker)
+            before_receipt = old_receipts[before]
+        if kind == "code" and cell.kind != "preamble":
+            receipt = _output_text(cell)
+            if receipt != before_receipt:
+                out["execution_count"] = None
+                out["outputs"] = [] if receipt is None else [{
+                    "name": "stdout",
+                    "output_type": "stream",
+                    "text": [line + "\\n" for line in receipt.split("\\n")],
+                }]
+        written.append(out)
+    data["cells"] = written
+
+    # The file's own indentation and final newline, Jupyter's for a new one.
+    indent = 1
+    if not fresh:
+        found = re.search(r"\\n([ \\t]+)\\"", base)
+        indent = found.group(1) if found else None
+    out = json.dumps(data, indent=indent, ensure_ascii=False)
+    return out + "\\n" if fresh or base.endswith("\\n") else out
+
+
+# --- knuth import -----------------------------------------------------------
 
 
 def import_files(files, echo=print):
@@ -1081,6 +1452,9 @@ MAX_TABLE_RESPONSE_BYTES = 8 * 1024 * 1024
 # and how long a path it will consider at all.
 MAX_DOCUMENT_BYTES = 8 * 1024 * 1024
 MAX_PATH_CHARS = 4096
+# A notebook's file carries its outputs (images above all), which the page
+# never sees: this bounds the file, MAX_DOCUMENT_BYTES the text read from it.
+MAX_NOTEBOOK_BYTES = 64 * 1024 * 1024
 # An Excel workbook is a zip read one sheet at a time (workbook.py), and the
 # sheet's text is held to MAX_DOCUMENT_BYTES; this bounds the file itself.
 MAX_WORKBOOK_BYTES = 32 * 1024 * 1024
@@ -2071,4 +2445,8 @@ def knuth_convert(raw):
     except ValueError as error:
         return json.dumps({"error": str(error)})
     return json.dumps({"text": serialize_document(doc), "commented": commented})
-`,g=class{onStatus;listeners;pyodide=null;micropip=null;installed=new Set;lastPreamble=null;ready;closed=!1;booted=!1;root=null;nextId=1;runs=new Map;waiters=new Map;constructor(e,t={}){this.onStatus=e,this.listeners=t,this.onStatus?.(`connecting`),this.ready=this.boot().then(()=>{this.booted=!0,this.onStatus?.(`ready`,!1)},e=>{console.error(`Pyodide failed to start`,e),this.onStatus?.(`kernel_failed`)})}async boot(){let{loadPyodide:e}=await t(async()=>{let{loadPyodide:e}=await import(`${m}pyodide.mjs`);return{loadPyodide:e}},[],import.meta.url),n=await e({indexURL:m});n.FS.mkdirTree(`/lib/knuth`);let r=[[`__init__.py`,i],[`artifacts.py`,a],[`complete.py`,o],[`contract.py`,s],[`env.py`,c],[`ipynb.py`,l],[`limits.py`,u],[`percent.py`,d],[`session.py`,f],[`kernel.py`,p]];for(let[e,t]of r)n.FS.writeFile(`/lib/knuth/${e}`,t,{encoding:`utf8`});n.runPython(`import sys; sys.path.insert(0, "/lib")`),n.globals.set(`_knuth_emit`,e=>this.receive(e)),n.runPython(h);try{await n.loadPackage(`micropip`),this.micropip=n.pyimport(`micropip`)}catch(e){console.warn(`micropip is unavailable; PyPI packages cannot be installed`,e)}this.pyodide=n}async providePackages(e,t,n){let i=this.pyodide;try{await i.loadPackagesFromImports(e)}catch(e){console.warn(`Could not preload packages for this cell`,e)}if(!this.micropip)return;for(let n of r(e))await this.micropipInstall(n,t);let a=[];try{i.globals.set(`_knuth_code`,e),a=JSON.parse(String(i.runPython(`knuth_missing_imports(_knuth_code)`)))}catch(e){console.warn(`Could not inspect imports`,e)}for(let e of a)await this.micropipInstall(e,t)}async provideHeader(e,t,n){if(!this.micropip||e===this.lastPreamble)return;this.lastPreamble=e;let r=this.pyodide,i;try{r.globals.set(`_knuth_preamble`,e),i=JSON.parse(String(r.runPython(`knuth_header_requirements(_knuth_preamble)`)))}catch(e){console.warn(`Could not read the document header`,e);return}i.error&&n?.onStream?.(`stderr`,`${i.error}\n`);for(let e of i.dependencies??[])await this.micropipInstall(e,t)}async micropipInstall(e,t){if(this.installed.has(e))return;let n=this.pyodide,r=e.split(/[<>=!~\[; ]/)[0];this.listeners.onDependency?.({id:t,state:`installing`,module:r,distribution:e});let i;try{n.globals.set(`_knuth_requirement`,e),i=String(await n.runPythonAsync(`await knuth_install(_knuth_requirement)`))}catch(e){i=String(e?.message||e)}i?this.listeners.onDependency?.({id:t,state:`failed`,module:r,distribution:e,error:`${i} (packages with compiled code need Python installed on this computer)`}):(this.installed.add(e),this.listeners.onDependency?.({id:t,state:`installed`,module:r,distribution:e}))}get isReady(){return this.booted&&!this.closed}receive(t){let n;try{n=JSON.parse(t)}catch{return}let r=typeof n.id==`number`?n.id:null;n.type===`stream`&&r!==null?this.runs.get(r)?.handlers?.onStream?.(n.which,String(n.text??``)):n.type===`figures`&&r!==null?this.runs.get(r)?.handlers?.onFigures?.(n.svgs??[],n.named??[]):n.type===`done`&&r!==null?(this.runs.get(r)?.resolve({ok:!0,result:n.result??null,traceback:null,bound:e(n.bound)}),this.runs.delete(r)):n.type===`error`&&r!==null?(this.runs.get(r)?.resolve({ok:!1,result:null,traceback:String(n.traceback??`error`)}),this.runs.delete(r)):r!==null&&this.waiters.has(r)&&(this.waiters.get(r)(n),this.waiters.delete(r))}async send(e){if(await this.ready,this.closed||!this.pyodide)return;let t=this.pyodide;t.globals.set(`_knuth_request`,JSON.stringify(e)),await t.runPythonAsync(`knuth_handle(_knuth_request)`)}async ask(e,t,n){if(await this.ready,this.closed||!this.pyodide)return n;let r=this.nextId++;return new Promise(i=>{this.waiters.set(r,e=>i(e.type===`protocol_error`?n:t(e))),this.send({...e,id:r}).catch(()=>{this.waiters.delete(r),i(n)})})}async run(e,t,n){if(await this.ready,this.closed||!this.pyodide)return{ok:!1,result:null,traceback:`Python is not running`};let r=this.nextId++;return n?.preamble!==void 0&&await this.provideHeader(n.preamble,r,t),await this.providePackages(e,r,t),new Promise(i=>{this.runs.set(r,{handlers:t,resolve:i}),this.send({type:`run`,id:r,code:e,scratch:n?.scratch??!1}).catch(e=>{this.runs.delete(r),i({ok:!1,result:null,traceback:String(e)})})})}interrupt(){console.warn(`Interrupt is not available in the browser preview.`)}async restart(e,t){if(await this.ready,this.closed||!this.pyodide)return;this.lastPreamble=null;let n=this.nextId++;await new Promise(e=>{this.waiters.set(n,()=>e()),this.send({type:`restart`,id:n}).catch(()=>e())}),this.onStatus?.(`ready`,!1)}jediLoading=null;async complete(e,t){return await this.ready,this.closed||!this.pyodide?null:(this.jediLoading??=this.pyodide.loadPackage(`jedi`).catch(()=>void 0),this.ask({type:`complete`,code:e,offset:t},e=>({start:Number(e.start??t),items:e.items??[]}),null))}namespace(){return this.ask({type:`namespace`},e=>e.vars??[],[])}artifacts(){return this.ask({type:`artifacts`},e=>({values:e.values??{},figures:e.figures??{}}),null)}table(e,t=0,n=100){return this.ask({type:`table`,name:e,offset:t,limit:n},e=>e,null)}figure(e){return this.ask({type:`figure`,name:e},e=>e,null)}async convert(e){if(await this.ready,this.closed||!this.pyodide)return null;this.pyodide.globals.set(`_knuth_notebook`,e);try{let e=await this.pyodide.runPythonAsync(`knuth_convert(_knuth_notebook)`);return JSON.parse(String(e))}catch(e){return{error:String(e)}}}async openPath(e){return null}async savePath(e,t){return null}async statPath(e){return null}async renamePath(e,t){return null}async persist(){return null}close(){this.closed=!0}};export{g as PyodideKernel};
+
+def knuth_to_notebook(text, base):
+    from knuth.ipynb import document_to_notebook
+    return document_to_notebook(text, base)
+`,g=class{onStatus;listeners;pyodide=null;micropip=null;installed=new Set;lastPreamble=null;ready;closed=!1;booted=!1;root=null;nextId=1;runs=new Map;waiters=new Map;constructor(e,t={}){this.onStatus=e,this.listeners=t,this.onStatus?.(`connecting`),this.ready=this.boot().then(()=>{this.booted=!0,this.onStatus?.(`ready`,!1)},e=>{console.error(`Pyodide failed to start`,e),this.onStatus?.(`kernel_failed`)})}async boot(){let{loadPyodide:e}=await t(async()=>{let{loadPyodide:e}=await import(`${m}pyodide.mjs`);return{loadPyodide:e}},[],import.meta.url),n=await e({indexURL:m});n.FS.mkdirTree(`/lib/knuth`);let r=[[`__init__.py`,i],[`artifacts.py`,a],[`complete.py`,o],[`contract.py`,s],[`env.py`,c],[`ipynb.py`,l],[`limits.py`,u],[`percent.py`,d],[`session.py`,f],[`kernel.py`,p]];for(let[e,t]of r)n.FS.writeFile(`/lib/knuth/${e}`,t,{encoding:`utf8`});n.runPython(`import sys; sys.path.insert(0, "/lib")`),n.globals.set(`_knuth_emit`,e=>this.receive(e)),n.runPython(h);try{await n.loadPackage(`micropip`),this.micropip=n.pyimport(`micropip`)}catch(e){console.warn(`micropip is unavailable; PyPI packages cannot be installed`,e)}this.pyodide=n}async providePackages(e,t,n){let i=this.pyodide;try{await i.loadPackagesFromImports(e)}catch(e){console.warn(`Could not preload packages for this cell`,e)}if(!this.micropip)return;for(let n of r(e))await this.micropipInstall(n,t);let a=[];try{i.globals.set(`_knuth_code`,e),a=JSON.parse(String(i.runPython(`knuth_missing_imports(_knuth_code)`)))}catch(e){console.warn(`Could not inspect imports`,e)}for(let e of a)await this.micropipInstall(e,t)}async provideHeader(e,t,n){if(!this.micropip||e===this.lastPreamble)return;this.lastPreamble=e;let r=this.pyodide,i;try{r.globals.set(`_knuth_preamble`,e),i=JSON.parse(String(r.runPython(`knuth_header_requirements(_knuth_preamble)`)))}catch(e){console.warn(`Could not read the document header`,e);return}i.error&&n?.onStream?.(`stderr`,`${i.error}\n`);for(let e of i.dependencies??[])await this.micropipInstall(e,t)}async micropipInstall(e,t){if(this.installed.has(e))return;let n=this.pyodide,r=e.split(/[<>=!~\[; ]/)[0];this.listeners.onDependency?.({id:t,state:`installing`,module:r,distribution:e});let i;try{n.globals.set(`_knuth_requirement`,e),i=String(await n.runPythonAsync(`await knuth_install(_knuth_requirement)`))}catch(e){i=String(e?.message||e)}i?this.listeners.onDependency?.({id:t,state:`failed`,module:r,distribution:e,error:`${i} (packages with compiled code need Python installed on this computer)`}):(this.installed.add(e),this.listeners.onDependency?.({id:t,state:`installed`,module:r,distribution:e}))}get isReady(){return this.booted&&!this.closed}receive(t){let n;try{n=JSON.parse(t)}catch{return}let r=typeof n.id==`number`?n.id:null;n.type===`stream`&&r!==null?this.runs.get(r)?.handlers?.onStream?.(n.which,String(n.text??``)):n.type===`figures`&&r!==null?this.runs.get(r)?.handlers?.onFigures?.(n.svgs??[],n.named??[]):n.type===`done`&&r!==null?(this.runs.get(r)?.resolve({ok:!0,result:n.result??null,traceback:null,bound:e(n.bound)}),this.runs.delete(r)):n.type===`error`&&r!==null?(this.runs.get(r)?.resolve({ok:!1,result:null,traceback:String(n.traceback??`error`)}),this.runs.delete(r)):r!==null&&this.waiters.has(r)&&(this.waiters.get(r)(n),this.waiters.delete(r))}async send(e){if(await this.ready,this.closed||!this.pyodide)return;let t=this.pyodide;t.globals.set(`_knuth_request`,JSON.stringify(e)),await t.runPythonAsync(`knuth_handle(_knuth_request)`)}async ask(e,t,n){if(await this.ready,this.closed||!this.pyodide)return n;let r=this.nextId++;return new Promise(i=>{this.waiters.set(r,e=>i(e.type===`protocol_error`?n:t(e))),this.send({...e,id:r}).catch(()=>{this.waiters.delete(r),i(n)})})}async run(e,t,n){if(await this.ready,this.closed||!this.pyodide)return{ok:!1,result:null,traceback:`Python is not running`};let r=this.nextId++;return n?.preamble!==void 0&&await this.provideHeader(n.preamble,r,t),await this.providePackages(e,r,t),new Promise(i=>{this.runs.set(r,{handlers:t,resolve:i}),this.send({type:`run`,id:r,code:e,scratch:n?.scratch??!1}).catch(e=>{this.runs.delete(r),i({ok:!1,result:null,traceback:String(e)})})})}interrupt(){console.warn(`Interrupt is not available in the browser preview.`)}async restart(e,t){if(await this.ready,this.closed||!this.pyodide)return;this.lastPreamble=null;let n=this.nextId++;await new Promise(e=>{this.waiters.set(n,()=>e()),this.send({type:`restart`,id:n}).catch(()=>e())}),this.onStatus?.(`ready`,!1)}jediLoading=null;async complete(e,t){return await this.ready,this.closed||!this.pyodide?null:(this.jediLoading??=this.pyodide.loadPackage(`jedi`).catch(()=>void 0),this.ask({type:`complete`,code:e,offset:t},e=>({start:Number(e.start??t),items:e.items??[]}),null))}namespace(){return this.ask({type:`namespace`},e=>e.vars??[],[])}artifacts(){return this.ask({type:`artifacts`},e=>({values:e.values??{},figures:e.figures??{}}),null)}table(e,t=0,n=100){return this.ask({type:`table`,name:e,offset:t,limit:n},e=>e,null)}figure(e){return this.ask({type:`figure`,name:e},e=>e,null)}async convert(e){if(await this.ready,this.closed||!this.pyodide)return null;this.pyodide.globals.set(`_knuth_notebook`,e);try{let e=await this.pyodide.runPythonAsync(`knuth_convert(_knuth_notebook)`);return JSON.parse(String(e))}catch(e){return{error:String(e)}}}async toNotebook(e,t){if(await this.ready,this.closed||!this.pyodide)return null;this.pyodide.globals.set(`_knuth_document`,e),this.pyodide.globals.set(`_knuth_notebook`,t??void 0);try{return{text:String(await this.pyodide.runPythonAsync(`knuth_to_notebook(_knuth_document, _knuth_notebook)`))}}catch(e){return{error:String(e)}}}async openPath(e){return null}async savePath(e,t){return null}async statPath(e){return null}async renamePath(e,t){return null}async persist(){return null}close(){this.closed=!0}};export{g as PyodideKernel};

@@ -107,6 +107,11 @@ export interface Kernel {
   figure(name: string): Promise<FigureResult | null>;
   /** .ipynb JSON in, percent-format document text out (null: no engine). */
   convert(text: string): Promise<ConvertResult | null>;
+  /** The other way: document text as .ipynb JSON, merged into `base` (the
+   *  notebook's JSON as its file holds it now) so what the page never
+   *  held survives. For a notebook held by a browser file handle or read
+   *  through the shell; by path, the engine's save does this itself. */
+  toNotebook(text: string, base: string | null): Promise<ConvertResult | null>;
   /** Documents by absolute path, read and written by the engine (APP.md).
    *  null: no engine connection. `sheet` names an Excel workbook's sheet. */
   openPath(path: string, sheet?: string): Promise<DocumentResult | null>;
@@ -175,6 +180,10 @@ function sessionId(): string {
   }
   return id;
 }
+
+// The engine's inbound frame cap (limits.py MAX_INBOUND_MESSAGE_BYTES),
+// less slack for the envelope.
+const MAX_CONVERT_WIRE_BYTES = 1024 * 1024 - 1024;
 
 export class SidecarKernel implements Kernel {
   private ws: WebSocket | null = null;
@@ -640,11 +649,25 @@ export class SidecarKernel implements Kernel {
   }
 
   async convert(text: string): Promise<ConvertResult | null> {
+    return this.askConvert({ text });
+  }
+
+  async toNotebook(text: string, base: string | null): Promise<ConvertResult | null> {
+    return this.askConvert({ text, to: 'notebook', ...(base === null ? {} : { base }) });
+  }
+
+  private async askConvert(body: { text: string; to?: 'notebook'; base?: string }): Promise<ConvertResult | null> {
     if (!this.connectedReady) return null;
+    // An oversized frame closes the socket instead of answering, so the
+    // refusal has to happen here, politely. Only a notebook held by a
+    // browser handle comes this way; by path the engine reads the file.
+    if (new TextEncoder().encode(JSON.stringify(body)).length > MAX_CONVERT_WIRE_BYTES) {
+      return { error: 'the notebook is too large for a browser tab: Knuth.app, or knuth app with its path, opens it' };
+    }
     const id = this.nextId++;
     return new Promise((resolve) => {
       this.convertWaiters.set(id, resolve);
-      this.send({ type: 'convert', id, text });
+      this.send({ type: 'convert', id, ...body });
     });
   }
 

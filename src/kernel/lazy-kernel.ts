@@ -88,6 +88,10 @@ export class LazyKernel implements Kernel {
     return (await (await this.real())?.convert(text)) ?? null;
   }
 
+  async toNotebook(text: string, base: string | null): Promise<ConvertResult | null> {
+    return (await (await this.real())?.toNotebook(text, base)) ?? null;
+  }
+
   async openPath(path: string, sheet?: string): Promise<DocumentResult | null> {
     return (await (await this.real())?.openPath(path, sheet)) ?? null;
   }

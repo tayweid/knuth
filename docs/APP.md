@@ -57,7 +57,29 @@ extensions, each becoming the system's own type where it has one (`.c` is
 an app declares (an imported `com.microsoft.typescript` loses to it, tried),
 so Knuth is offered for those videos too — harmless at Alternate rank.
 Excel workbooks (`.xlsx`, `.xlsm`) are an "Excel workbook" type with the
-Viewer role, as notebooks are: Knuth shows one and never writes it.
+Viewer role: Knuth shows one and never writes it. Jupyter notebooks were
+Viewers too while opening one made a `.py` beside it; since 2026-11-27 a
+notebook is edited in place (below), so its type is an Editor and
+Make Knuth the Default Editor… offers `.ipynb` with the code.
+
+DECIDED (Taylor, 2026-11-27): **A notebook is a document, not an import.**
+"I need to go to another .ipynb editor, which makes it hard to have just
+one app for all coding." An `.ipynb` opens under its own name and autosaves
+into itself. The page still edits one thing, percent text: the notebook is
+translated where the file is read and written (`python/knuth/ipynb.py`,
+called by `files.py` for a path, and through `convert` for a page with no
+engine path), so nothing else in the page knows the difference. A save
+merges into the notebook on disk: every cell keeps its id and metadata,
+an unchanged cell keeps its source bytes and its outputs (images too), and
+a notebook nobody edited is written back byte for byte. A cell Knuth ran
+since carries its output lines as one stdout stream. Not yet: the figures
+Knuth draws are not written into the notebook, so a cell re-run here loses
+its image there. The packages header is the notebook's hidden first cell
+(where uv and juv keep it); uv never reads the notebook itself, the
+session's scratch environment stands in (ENVIRONMENT.md). Renaming
+`a.ipynb` to `a.py`, or back, rewrites the file as the other kind.
+`knuth import` still makes a `.py` beside a notebook for whoever wants to
+leave notebooks behind.
 
 DECIDED: **File I/O moves to the engine.** The page no longer holds browser
 file handles when it has a path: open, save, rename, change-polling and the
@@ -546,8 +568,9 @@ rebuilds the cell that is running.
 - `restart{id, root?}` — a restart may move the session: opening a document
   in another folder is a new project.
 - `open{id, path, sheet?}` → `document{id, path, name, text, modified}` or
-  `document{id, error}`. An `.ipynb` path converts (the one converter) and
-  comes back `unsaved: true` with a sibling `.py` path. An `.xlsx`/`.xlsm`
+  `document{id, error}`. An `.ipynb` path comes back under its own path
+  with its cells as percent text, and a `save` of that text is merged
+  into the notebook (`ipynb.py`). An `.xlsx`/`.xlsm`
   path comes back as the CSV text of one sheet (`sheet` by name, else the
   first visible one) under its own path, with `workbook{sheets, sheet,
   rows, truncated}`; the page shows it read-only (DESIGN.md, "Other

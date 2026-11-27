@@ -1,10 +1,11 @@
-"""Notebook import: .ipynb in, percent-format .py out, nothing clobbered."""
+"""Notebooks as documents: .ipynb read as percent text and written back
+into itself, and `knuth import`'s one-way .py beside it."""
 
 import json
 
 import pytest
 
-from knuth.ipynb import import_files, notebook_to_document
+from knuth.ipynb import document_to_notebook, import_files, notebook_text, notebook_to_document
 from knuth.percent import parse_document, serialize_document
 
 
@@ -41,17 +42,17 @@ def test_notebook_becomes_percent_document():
     assert reparsed.cells[0].source[:3] == ["# # Demo", "#", "# Prose *here*."]
     # Magic and shell lines are commented out; real code is untouched.
     assert reparsed.cells[1].source[:4] == [
-        "# %matplotlib inline",
+        "#% %matplotlib inline",
         "import math",
-        "# !pip install nothing",
+        "#% !pip install nothing",
         "x = 1",
     ]
     assert commented == 4, commented  # two magic lines, two raw lines
-    # Raw cells arrive fully commented.
+    # Raw cells arrive fully commented, under their own marker.
+    assert reparsed.cells[2].marker == "# %% [raw]"
     assert reparsed.cells[2].source[:2] == ["# raw text", "# passes through"]
-    # Outputs are dropped: knuth run regenerates receipts.
-    assert reparsed.cells[3].output == []
-    assert "1\\n" not in text and "stream" not in text
+    # What a cell printed is its output lines.
+    assert reparsed.cells[3].output == ["#-> 1"]
 
 
 def test_marker_lookalikes_cannot_split_cells():
@@ -95,9 +96,13 @@ def test_convert_request_rides_the_same_converter():
     assert msg == {
         "type": "converted",
         "id": 9,
-        "text": "# %%\n# %time 1\ny = 2\n",
+        "text": "# %%\n#% %time 1\ny = 2\n",
         "commented": 1,
     }
+
+    back = _convert_response({"id": 11, "to": "notebook", "text": "# %%\n#% %time 1\ny = 3\n", "base": notebook(code("%time 1", "y = 2"))})
+    assert back["type"] == "converted" and back["id"] == 11, back
+    assert json.loads(back["text"])["cells"][0]["source"] == ["%time 1\n", "y = 3"]
 
     refusal = _convert_response({"id": 10, "text": "not json"})
     assert refusal["type"] == "converted" and refusal["id"] == 10, refusal
@@ -129,3 +134,119 @@ def test_import_files_converts_and_never_overwrites(tmp_path):
     nb2.write_text(notebook(code("y = 1")))
     assert import_files([tmp_path / "ghost.ipynb", bad, nb2], echo=echo) == 1
     assert (tmp_path / "second.py").exists()
+
+
+# --- written back -----------------------------------------------------------
+
+PNG = {"output_type": "display_data", "data": {"image/png": "iVBORw0KGgo=", "text/plain": ["<Figure>"]}, "metadata": {}}
+
+
+def jupyter(cells, minor=5):
+    """A notebook exactly as Jupyter writes one."""
+    nb = {
+        "cells": cells,
+        "metadata": {"kernelspec": {"display_name": "Python 3", "language": "python", "name": "python3"}},
+        "nbformat": 4,
+        "nbformat_minor": minor,
+    }
+    return json.dumps(nb, indent=1, ensure_ascii=False, sort_keys=True) + "\n"
+
+
+def sample():
+    return jupyter([
+        {"cell_type": "markdown", "id": "aa", "metadata": {}, "source": ["# Título\n", "\n", "Prose."]},
+        {"cell_type": "code", "execution_count": 1, "id": "bb", "metadata": {"tags": ["keep"]},
+         "outputs": [], "source": ["%matplotlib inline\n", "import math"]},
+        {"cell_type": "code", "execution_count": 2, "id": "cc", "metadata": {},
+         "outputs": [{"name": "stdout", "output_type": "stream", "text": ["3\n"]}, PNG],
+         "source": "x = 1 + 2\nprint(x)"},
+        {"cell_type": "raw", "id": "dd", "metadata": {}, "source": ["raw text"]},
+    ])
+
+
+def test_a_notebook_nobody_touched_is_written_back_byte_for_byte():
+    base = sample()
+    assert document_to_notebook(notebook_text(base), base) == base
+    # Other tools' shapes too: no final newline, two-space indent, no ids.
+    other = json.dumps(json.loads(jupyter([{"cell_type": "code", "execution_count": None, "metadata": {},
+                                            "outputs": [], "source": ["a = 1\n", "\n"]}], minor=4)), indent=2)
+    assert document_to_notebook(notebook_text(other), other) == other
+
+
+def test_an_edit_keeps_everything_the_page_never_held():
+    base = sample()
+    text = notebook_text(base)
+    assert "#% %matplotlib inline\nimport math\n" in text
+    assert "print(x)\n#-> 3\n" in text
+    edited = text.replace("import math", "import math, sys").replace("# Prose.", "# Prose, edited.")
+    edited += "\n# %%\ny = 2\n"
+    cells = json.loads(document_to_notebook(edited, base))["cells"]
+    before = json.loads(base)["cells"]
+
+    assert [c["id"] for c in cells[:4]] == ["aa", "bb", "cc", "dd"]
+    assert cells[0]["source"] == ["# Título\n", "\n", "Prose, edited."]
+    # The magic is live again in the notebook, and the cell keeps its tags.
+    assert cells[1]["source"] == ["%matplotlib inline\n", "import math, sys"]
+    assert cells[1]["metadata"] == {"tags": ["keep"]}
+    # An untouched cell is the very same cell: its image, its count, and
+    # its source still the one string it was.
+    assert cells[2] == before[2]
+    assert cells[3] == before[3]
+    # A new cell is a valid one, with an id of its own.
+    assert cells[4]["cell_type"] == "code" and cells[4]["source"] == ["y = 2"]
+    assert cells[4]["outputs"] == [] and cells[4]["execution_count"] is None
+    assert cells[4]["id"] not in {"aa", "bb", "cc", "dd"} and cells[4]["metadata"] == {}
+
+
+def test_a_cell_knuth_ran_carries_its_output_lines():
+    base = sample()
+    text = notebook_text(base).replace("#-> 3", "#-> 4\n#-> figs/x.svg")
+    cell = json.loads(document_to_notebook(text, base))["cells"][2]
+    assert cell["outputs"] == [{"name": "stdout", "output_type": "stream", "text": ["4\n", "figs/x.svg\n"]}]
+    assert cell["execution_count"] is None
+    # Output lines cleared: the notebook's outputs go with them.
+    cleared = notebook_text(base).replace("#-> 3\n", "")
+    assert json.loads(document_to_notebook(cleared, base))["cells"][2]["outputs"] == []
+
+
+def test_deleting_and_moving_cells_keeps_the_rest_paired():
+    base = sample()
+    doc = parse_document(notebook_text(base))
+    del doc.cells[1]
+    cells = json.loads(document_to_notebook(serialize_document(doc), base))["cells"]
+    assert [c["id"] for c in cells] == ["aa", "cc", "dd"]
+    assert cells[1]["outputs"][1] == PNG
+
+
+def test_a_document_becomes_a_new_notebook_and_reads_back_the_same():
+    text = (
+        "# /// script\n# requires-python = \">=3.13\"\n# dependencies = []\n# ///\n\n"
+        "# %% [markdown]\n# Hello\n#\n# World\n\n"
+        "# %% load\nx = 1\n#-> 1\n\n"
+        "# %% scratch\n#| x + 1\n\n"
+        "# %%\n#% !ls\ny = 2\n"
+    )
+    made = document_to_notebook(text)
+    nb = json.loads(made)
+    assert nb["nbformat"] == 4 and nb["nbformat_minor"] == 5
+    assert [c["cell_type"] for c in nb["cells"]] == ["code", "markdown", "code", "raw", "code"]
+    assert len({c["id"] for c in nb["cells"]}) == 5
+    # The packages are a hidden first cell, where uv and juv keep them.
+    assert nb["cells"][0]["source"][0] == "# /// script\n"
+    assert nb["cells"][0]["metadata"] == {"jupyter": {"source_hidden": True}}
+    assert nb["cells"][2]["metadata"] == {"knuth": {"marker": "# %% load"}}
+    # A scratch cell is one Jupyter does not run either.
+    assert nb["cells"][3]["source"] == ["x + 1"]
+    assert nb["cells"][4]["source"] == ["!ls\n", "y = 2"]
+    assert notebook_text(made) == text
+    assert document_to_notebook(text, made) == made
+
+
+def test_lines_that_only_look_like_magics_stay_python():
+    nb = notebook(code("total = (a", "    % b)"))
+    assert notebook_text(nb) == "# %%\ntotal = (a\n    % b)\n"
+
+
+def test_a_broken_base_is_replaced_not_merged():
+    made = json.loads(document_to_notebook("# %%\nx = 1\n", "{not json"))
+    assert made["cells"][0]["source"] == ["x = 1"]

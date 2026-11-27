@@ -1,5 +1,5 @@
-// Plain files: everything Knuth opens that is not a .py cell document or
-// an .ipynb. They open in the source editor, highlighted when CodeMirror
+// Plain files: everything Knuth opens that is not a cell document (a .py
+// or an .ipynb notebook). They open in the source editor, highlighted when CodeMirror
 // knows the language and indented the way the file already is.
 
 import { LanguageDescription, type LanguageSupport } from '@codemirror/language';

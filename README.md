@@ -95,9 +95,12 @@ file beside it. Knuth saves as you type; **Autosave**, under Open's
 chevron, turns that off for one document, and a Save button shows beside
 its name.
 
-Have notebooks? Open a `.ipynb` and Knuth turns it into a new `.py` beside
-it, leaving the notebook alone. `knuth import *.ipynb` does a whole folder
-at once.
+Have notebooks? A `.ipynb` opens like any other document and saves back
+into itself: cells you did not touch keep their outputs, and Jupyter still
+opens it. Lines Jupyter runs but Python does not (`%matplotlib inline`,
+`!pip install …`) show as `#% ` comments and go back as they were. To leave
+notebooks behind instead, `knuth import *.ipynb` turns a whole folder into
+`.py` documents, or rename one from `.ipynb` to `.py`.
 
 ## Values and figures
 

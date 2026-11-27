@@ -15,9 +15,8 @@ import os
 from pathlib import Path
 
 from . import env, workbook
-from .ipynb import notebook_to_document
-from .limits import MAX_DOCUMENT_BYTES, MAX_PATH_CHARS, MAX_WORKBOOK_BYTES
-from .percent import serialize_document
+from .ipynb import document_to_notebook, is_notebook, notebook_text
+from .limits import MAX_DOCUMENT_BYTES, MAX_NOTEBOOK_BYTES, MAX_PATH_CHARS, MAX_WORKBOOK_BYTES
 from .contract import atomic_write
 
 
@@ -69,8 +68,9 @@ def open_document(value, sheet=None):
             "modified": _modified(path),
             "workbook": book,
         }
-    if size > MAX_DOCUMENT_BYTES:
-        return {"error": f"{path.name} is larger than {MAX_DOCUMENT_BYTES // (1024 * 1024)} MB"}
+    limit = MAX_NOTEBOOK_BYTES if is_notebook(path) else MAX_DOCUMENT_BYTES
+    if size > limit:
+        return {"error": f"{path.name} is larger than {limit // (1024 * 1024)} MB"}
     try:
         raw = path.read_bytes()
     except OSError as exc:
@@ -80,22 +80,16 @@ def open_document(value, sheet=None):
     except UnicodeDecodeError:
         return {"error": f"{path.name} is not UTF-8 text"}
 
-    if path.suffix.lower() == ".ipynb":
-        # One-way import, the one converter: the document arrives unsaved
-        # under a sibling .py name; the notebook is never touched.
+    if is_notebook(path):
+        # A notebook is a document under its own path: the page gets its
+        # cells as percent text, and save_document writes them back into
+        # it (ipynb.py).
         try:
-            doc, commented = notebook_to_document(text)
+            text = notebook_text(text)
         except ValueError as exc:
-            return {"error": str(exc)}
-        target = path.with_suffix(".py")
-        return {
-            "path": str(target),
-            "name": target.name,
-            "text": serialize_document(doc),
-            "modified": None,
-            "unsaved": True,
-            "commented": commented,
-        }
+            return {"error": f"{path.name} is {exc}"}
+        if len(text.encode("utf-8")) > MAX_DOCUMENT_BYTES:
+            return {"error": f"{path.name} has more than {MAX_DOCUMENT_BYTES // (1024 * 1024)} MB of cells"}
     return {
         "path": str(path),
         "name": path.name,
@@ -116,7 +110,11 @@ def save_document(value, text):
         # Whatever the page holds, it is never written over a workbook.
         return {"error": f"{path.name} is an Excel workbook, which Knuth only reads"}
     header = None
-    if not path.exists() and path.suffix.lower() == ".py":
+    if is_notebook(path):
+        # Written into the notebook that is there, which keeps what the
+        # page never held: ids, metadata, and outputs nothing has redone.
+        text = document_to_notebook(text, _read_text(path))
+    elif not path.exists() and path.suffix.lower() == ".py":
         # A new document gets its environment header (ENVIRONMENT.md). The
         # reply carries the lines so the page splices them into its copy.
         # Only a Python one: a CSV or a README saved as new stays as typed.
@@ -129,6 +127,26 @@ def save_document(value, text):
     if header:
         reply["header"] = header
     return reply
+
+
+def _read_text(path):
+    """A file's text, or None when it is not there to read."""
+    try:
+        return path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def document_text(value):
+    """The text the page holds for the document at a path: a notebook's
+    cells as percent text, any other file's own. None when unreadable."""
+    text = _read_text(Path(value))
+    if text is None or not is_notebook(value):
+        return text
+    try:
+        return notebook_text(text)
+    except ValueError:
+        return None
 
 
 def stat_document(value):
@@ -160,6 +178,17 @@ def rename_document(value, name):
         return {"error": f"{path.name} does not exist"}
     if target.exists() and not os.path.samefile(path, target):
         return {"error": f"{name} already exists"}
+    if is_notebook(path) != is_notebook(target):
+        # A name that changes what the file is (a.ipynb to a.py, or back)
+        # rewrites it as that, rather than leaving JSON under a .py name.
+        text = document_text(path)
+        if text is None:
+            return {"error": f"{path.name} could not be read"}
+        saved = save_document(str(target), text)
+        if "error" in saved:
+            return saved
+        path.unlink(missing_ok=True)
+        return {"path": str(target), "name": target.name, "modified": _modified(target)}
     try:
         os.replace(path, target)
     except OSError as exc:

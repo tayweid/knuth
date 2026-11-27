@@ -40,20 +40,61 @@ def test_open_refuses_binary_and_oversized_files(tmp_path):
     assert "larger than" in files.open_document(str(huge))["error"]
 
 
-def test_open_converts_a_notebook_into_an_unsaved_sibling(tmp_path):
+NOTEBOOK = json.dumps({
+    "cells": [{
+        "cell_type": "code", "execution_count": 1, "id": "a1", "metadata": {},
+        "outputs": [{"data": {"image/png": "iVBORw0KGgo="}, "metadata": {}, "output_type": "display_data"}],
+        "source": ["x = 1"],
+    }],
+    "metadata": {"kernelspec": {"name": "python3"}},
+    "nbformat": 4,
+    "nbformat_minor": 5,
+}, indent=1) + "\n"
+
+
+def test_a_notebook_opens_as_itself_and_saves_into_itself(tmp_path):
     notebook = tmp_path / "nb.ipynb"
-    notebook.write_text(json.dumps({
-        "nbformat": 4,
-        "cells": [{"cell_type": "code", "source": ["x = 1\n"]}],
-    }))
+    notebook.write_text(NOTEBOOK)
     reply = files.open_document(str(notebook))
-    assert reply["unsaved"] is True
-    assert reply["path"] == str(tmp_path / "nb.py")
-    assert reply["name"] == "nb.py"
-    assert "x = 1" in reply["text"]
-    assert reply["modified"] is None
-    assert notebook.exists()  # never touched
-    assert not (tmp_path / "nb.py").exists()  # never written by open
+    assert reply["path"] == str(notebook) and reply["name"] == "nb.ipynb"
+    assert reply["text"] == "# %%\nx = 1\n"
+    assert reply["modified"] == int(notebook.stat().st_mtime * 1000)
+    assert "unsaved" not in reply
+    assert not (tmp_path / "nb.py").exists()
+
+    # Saved untouched, the file is the file it was.
+    saved = files.save_document(str(notebook), reply["text"])
+    assert "error" not in saved and "header" not in saved
+    assert notebook.read_text() == NOTEBOOK
+
+    # Saved with a new cell, it is still a notebook, image and all.
+    files.save_document(str(notebook), reply["text"] + "\n# %% [markdown]\n# Note\n")
+    cells = json.loads(notebook.read_text())["cells"]
+    assert cells[0] == json.loads(NOTEBOOK)["cells"][0]
+    assert cells[1]["cell_type"] == "markdown" and cells[1]["source"] == ["Note"]
+    assert files.open_document(str(notebook))["text"] == "# %%\nx = 1\n\n# %% [markdown]\n# Note\n"
+
+
+def test_a_new_notebook_is_written_as_one(tmp_path):
+    notebook = tmp_path / "fresh.ipynb"
+    saved = files.save_document(str(notebook), "# %%\ny = 2\n")
+    assert "error" not in saved and "header" not in saved
+    data = json.loads(notebook.read_text())
+    assert data["nbformat"] == 4 and data["cells"][0]["source"] == ["y = 2"]
+
+
+def test_renaming_across_the_two_kinds_rewrites_the_file(tmp_path):
+    notebook = tmp_path / "nb.ipynb"
+    notebook.write_text(NOTEBOOK)
+    reply = files.rename_document(str(notebook), "nb.py")
+    assert reply["name"] == "nb.py" and not notebook.exists()
+    assert (tmp_path / "nb.py").read_text().endswith("# %%\nx = 1\n")
+
+    back = files.rename_document(str(tmp_path / "nb.py"), "again.ipynb")
+    assert back["name"] == "again.ipynb" and not (tmp_path / "nb.py").exists()
+    cells = json.loads((tmp_path / "again.ipynb").read_text())["cells"]
+    # The header the .py gained is the notebook's first cell; the code follows.
+    assert cells[0]["source"][0] == "# /// script\n" and cells[-1]["source"] == ["x = 1"]
 
 
 def test_open_names_a_broken_notebook(tmp_path):

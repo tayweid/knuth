@@ -156,6 +156,10 @@ def knuth_convert(raw):
     except ValueError as error:
         return json.dumps({"error": str(error)})
     return json.dumps({"text": serialize_document(doc), "commented": commented})
+
+def knuth_to_notebook(text, base):
+    from knuth.ipynb import document_to_notebook
+    return document_to_notebook(text, base)
 `;
 
 export class PyodideKernel implements Kernel {
@@ -477,6 +481,18 @@ export class PyodideKernel implements Kernel {
     try {
       const raw = await this.pyodide.runPythonAsync('knuth_convert(_knuth_notebook)');
       return JSON.parse(String(raw)) as ConvertResult;
+    } catch (error) {
+      return { error: String(error) };
+    }
+  }
+
+  async toNotebook(text: string, base: string | null): Promise<ConvertResult | null> {
+    await this.ready;
+    if (this.closed || !this.pyodide) return null;
+    this.pyodide.globals.set('_knuth_document', text);
+    this.pyodide.globals.set('_knuth_notebook', base ?? undefined);
+    try {
+      return { text: String(await this.pyodide.runPythonAsync('knuth_to_notebook(_knuth_document, _knuth_notebook)')) };
     } catch (error) {
       return { error: String(error) };
     }

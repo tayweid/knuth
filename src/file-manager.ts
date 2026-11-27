@@ -1,4 +1,5 @@
-// Real files: open/save .py cell documents on disk. Two modes (APP.md):
+// Real files: open/save cell documents (.py, and .ipynb notebooks, which
+// the page holds as the same percent text) on disk. Two modes (APP.md):
 //
 // - By PATH: the document has an absolute path and the engine reads,
 //   writes, stats and renames it over the socket. This is Knuth.app, and
@@ -12,6 +13,7 @@
 
 import { parseDocument, serializeDocument, type KnuthDocument } from './format/percent.ts';
 import type {
+  ConvertResult,
   DocumentResult,
   PersistedResult,
   RenamedResult,
@@ -38,9 +40,13 @@ export interface FileHooks {
   /** Displayed figures per cell, for the session stash / its restore. */
   getFigures?(): Array<string[] | null>;
   setFigures?(figures: Array<string[] | null>): void;
-  /** .ipynb JSON → percent-format text, via the engine's one converter
-   *  (null: no engine connection). */
-  convert?(text: string): Promise<{ text?: string; error?: string; commented?: number } | null>;
+  /** A notebook held by a browser file handle: its JSON as the percent
+   *  text the page edits, and that text back as JSON merged into `base`
+   *  (the file as it is now), both by the engine's one translation
+   *  (python/knuth/ipynb.py; null: no Python yet). By path the answerer
+   *  of openPath/savePath translates, and these are not called. */
+  notebookText?(raw: string): Promise<ConvertResult | null>;
+  notebookJson?(text: string, base: string | null): Promise<ConvertResult | null>;
   /** The open file changed on disk under a clean document (an outside
    *  editor, knuth run receipts): here is its fresh parse. */
   onDiskChange?(doc: KnuthDocument): void;
@@ -72,6 +78,17 @@ export interface FileHooks {
  *  at a time, and never written (python/knuth/workbook.py). */
 export function isWorkbook(name: string): boolean {
   return /\.xls[xm]$/i.test(name);
+}
+
+/** A Jupyter notebook, by its name: a cell document like a .py, held as
+ *  percent text and written back into its own JSON. */
+export function isNotebook(name: string): boolean {
+  return /\.ipynb$/i.test(name);
+}
+
+/** The cell workbench's documents; every other name is a plain file. */
+export function isCellDocument(name: string): boolean {
+  return /\.py$/i.test(name) || isNotebook(name);
 }
 
 /** The folder part of an absolute path, either separator. */
@@ -109,7 +126,7 @@ function readRecentPaths(): RecentPath[] {
   }
 }
 
-// Any text file opens: .py as a cell document, .ipynb converted, and
+// Any text file opens: .py and .ipynb as cell documents, and
 // everything else in the plain source editor (plain-file.ts names them).
 // One picker type carries them all — separate filter entries would hide
 // .py files exactly when someone is looking for either.
@@ -152,31 +169,6 @@ function writeAutosaveOff(off: Set<string>) {
  *  (refused after the save, or a shell that stopped): the record's own
  *  commits before and after the write take seconds on a large project. */
 const HOLD_MS = 30_000;
-
-// The engine's inbound frame cap (limits.py MAX_INBOUND_MESSAGE_BYTES,
-// minus envelope slack): an oversized frame closes the socket instead of
-// answering, so the refusal has to happen here, politely.
-const MAX_CONVERT_WIRE_BYTES = 1024 * 1024 - 1024;
-
-/** Outputs dominate a notebook's bytes and the converter drops them
- *  anyway: send only what conversion reads, so real notebooks fit under
- *  the engine's frame cap. Anything unparseable passes through as-is —
- *  the engine's converter is the one voice for naming a bad notebook. */
-function slimNotebook(raw: string): string {
-  try {
-    const data = JSON.parse(raw) as { nbformat?: unknown; cells?: unknown };
-    if (!Array.isArray(data.cells)) return raw;
-    return JSON.stringify({
-      nbformat: data.nbformat,
-      cells: data.cells.map((cell) => {
-        const { cell_type, source } = (cell ?? {}) as Record<string, unknown>;
-        return { cell_type, source };
-      }),
-    });
-  } catch {
-    return raw;
-  }
-}
 
 /** Nothing written in it: no line but blank ones, before the cells, in
  *  them or in their outputs (a new document, or one emptied again). */
@@ -306,7 +298,12 @@ export class FileManager {
     }
     if (file.lastModified === this.diskModified) return;
     this.diskModified = file.lastModified;
-    const text = await file.text();
+    let text: string;
+    try {
+      text = await this.readText(file);
+    } catch {
+      return; // a notebook mid-write elsewhere: the next change is read
+    }
     if (text === serializeDocument(this.hooks.getDoc())) return;
     this.hooks.onDiskChange?.(parseDocument(text));
     this.hooks.message(`${this.name} changed on disk — reloaded`);
@@ -807,29 +804,6 @@ export class FileManager {
     this.root = dirname(reply.path);
     this.name = reply.name ?? basename(reply.path);
     this.workbook = reply.workbook ?? null;
-    if (reply.unsaved) {
-      // A converted notebook: adopt the sibling .py path only if nothing is
-      // there yet — autosave would otherwise write over someone's file.
-      const existing = await this.hooks.statPath?.(reply.path);
-      const free = !!existing && !existing.error && existing.modified == null;
-      this.path = free ? reply.path : null;
-      this.readAutosave(this.path);
-      this.hooks.setDoc(parseDocument(reply.text));
-      this.dirty = true;
-      this.diskModified = 0;
-      this.saveFailedNotified = false;
-      this.writeFailure = null;
-      this.hooks.onState();
-      const note = reply.commented ? `, ${reply.commented} line(s) commented out` : '';
-      this.hooks.message(
-        free
-          ? `Imported ${basename(path)}${note} — saving as ${this.name}`
-          : `Imported ${basename(path)}${note} — ${this.name} exists, choose where to save`,
-      );
-      if (free) this.noteChange();
-      this.stash();
-      return true;
-    }
     this.path = reply.path;
     this.readAutosave(this.path);
     this.hooks.setDoc(parseDocument(reply.text));
@@ -923,7 +897,7 @@ export class FileManager {
     const stem = this.name.replace(/\.[^.]+$/, '');
     const name = book.sheets.length > 1 ? `${stem} - ${book.sheet}.csv` : `${stem}.csv`;
     if (!this.hooks.pickSavePath) {
-      this.download(name);
+      await this.download(name);
       return;
     }
     const path = await this.hooks.pickSavePath(name);
@@ -962,9 +936,34 @@ export class FileManager {
     }
   }
 
+  /** A file's contents as the document text the page edits: a notebook's
+   *  cells as percent text, any other file's own. Throws why not, for a
+   *  notebook that cannot be read. */
+  private async readText(file: File): Promise<string> {
+    const raw = await file.text();
+    if (!isNotebook(file.name)) return raw;
+    const result = await this.hooks.notebookText?.(raw);
+    if (!result) throw new Error('a notebook needs Python, which is not running yet');
+    if (typeof result.text !== 'string') throw new Error(result.error ?? 'it is not a notebook');
+    return result.text;
+  }
+
+  /** The document as a file named `name` holds it: its text, or for a
+   *  notebook its JSON, merged into what `base` reads from the file now
+   *  (null: none). Throws why not. */
+  private async fileText(name: string, base: () => Promise<string | null>): Promise<string> {
+    const text = serializeDocument(this.hooks.getDoc());
+    if (!isNotebook(name)) return text;
+    const result = await this.hooks.notebookJson?.(text, await base());
+    if (!result) throw new Error('a notebook needs Python, which is not running yet');
+    if (typeof result.text !== 'string') throw new Error(result.error ?? 'the notebook could not be written');
+    return result.text;
+  }
+
   private async write(handle: FileSystemFileHandle) {
+    const content = await this.fileText(handle.name, async () => (await handle.getFile()).text());
     const writable = await handle.createWritable();
-    await writable.write(serializeDocument(this.hooks.getDoc()));
+    await writable.write(content);
     await writable.close();
     // Our own write is not an external change: move the baseline past it.
     this.diskModified = (await handle.getFile()).lastModified;
@@ -994,47 +993,10 @@ export class FileManager {
     }
     try {
       const [handle] = await window.showOpenFilePicker!({ types: PY_TYPE });
-      if (/\.ipynb$/i.test(handle.name)) {
-        await this.importNotebook(await handle.getFile());
-      } else {
-        await this.loadHandle(handle);
-      }
+      await this.loadHandle(handle);
     } catch (e) {
       if ((e as DOMException)?.name !== 'AbortError') console.warn(e);
     }
-  }
-
-  /** Open a notebook: the engine converts, and the document arrives as an
-   *  unsaved .py named after it — saving writes the .py wherever the save
-   *  flow lands it; the .ipynb itself is never touched (one-way import). */
-  async importNotebook(file: File) {
-    if (!this.hooks.convert) return;
-    const slimmed = slimNotebook(await file.text());
-    if (new TextEncoder().encode(JSON.stringify(slimmed)).length > MAX_CONVERT_WIRE_BYTES) {
-      this.hooks.message(`${file.name} is too large to import here — run: knuth import`);
-      return;
-    }
-    const result = await this.hooks.convert(slimmed);
-    if (!result) {
-      this.hooks.message('Importing a notebook needs the engine — is it running?');
-      return;
-    }
-    if (typeof result.text !== 'string') {
-      this.hooks.message(`Could not import ${file.name}: ${result.error ?? 'no conversion result'}`);
-      return;
-    }
-    this.name = file.name.replace(/\.ipynb$/i, '.py');
-    this.workbook = null;
-    this.hooks.setDoc(parseDocument(result.text));
-    this.handle = null;
-    this.path = null;
-    this.pendingHandle = null;
-    this.dirty = true;
-    this.writeBlockedNotified = false;
-    this.hooks.onState();
-    const note = result.commented ? `, ${result.commented} line(s) commented out` : '';
-    this.hooks.message(`Imported ${file.name}${note} — saving writes ${this.name}`);
-    this.stash();
   }
 
   /** Folders the user has already granted, newest first. */
@@ -1080,10 +1042,17 @@ export class FileManager {
 
   async loadHandle(handle: FileSystemFileHandle) {
     const file = await handle.getFile();
+    let text: string;
+    try {
+      text = await this.readText(file);
+    } catch (error) {
+      this.hooks.message(`Could not open ${file.name}: ${error instanceof Error ? error.message : String(error)}`);
+      return;
+    }
     this.path = null;
     this.name = file.name;
     this.workbook = null;
-    this.hooks.setDoc(parseDocument(await file.text()));
+    this.hooks.setDoc(parseDocument(text));
     this.handle = handle;
     this.diskModified = file.lastModified;
     this.dirty = false;
@@ -1172,7 +1141,7 @@ export class FileManager {
       return;
     }
     if (!this.supportsFS) {
-      this.download();
+      await this.download();
       return;
     }
     if (!this.handle) {
@@ -1221,8 +1190,12 @@ export class FileManager {
         this.hooks.message('Renaming needs a newer Chrome (FileSystemHandle.move)');
         return false;
       }
+      const was = this.name;
       try {
         await this.handle.move(newName);
+        // A name that changes what the file is (a.ipynb to a.py, or
+        // back) rewrites it as that, as the engine's rename does.
+        if (isNotebook(was) !== isNotebook(newName)) await this.write(this.handle);
       } catch (e) {
         console.warn('Rename failed', e);
         this.hooks.message('Could not rename the file');
@@ -1370,13 +1343,19 @@ export class FileManager {
     input.onchange = async () => {
       const file = input.files?.[0];
       if (!file) return;
-      if (/\.ipynb$/i.test(file.name)) {
-        await this.importNotebook(file);
+      let text: string;
+      try {
+        text = await this.readText(file);
+      } catch (error) {
+        this.hooks.message(`Could not open ${file.name}: ${error instanceof Error ? error.message : String(error)}`);
         return;
       }
+      // With no handle the file cannot be read again: a notebook's own
+      // JSON is kept, for the download to be written into.
+      this.uploaded = isNotebook(file.name) ? { name: file.name, raw: await file.text() } : null;
       this.name = file.name;
       this.workbook = null;
-      this.hooks.setDoc(parseDocument(await file.text()));
+      this.hooks.setDoc(parseDocument(text));
       this.handle = null;
       this.path = null;
       this.dirty = false;
@@ -1438,9 +1417,19 @@ export class FileManager {
     URL.revokeObjectURL(a.href);
   }
 
-  private download(name = this.name) {
-    const type = /\.py$/i.test(name) ? 'text/x-python' : 'text/plain';
-    const blob = new Blob([serializeDocument(this.hooks.getDoc())], { type });
+  /** A notebook opened without a handle (openViaInput), as it was read. */
+  private uploaded: { name: string; raw: string } | null = null;
+
+  private async download(name = this.name) {
+    const type = /\.py$/i.test(name) ? 'text/x-python' : isNotebook(name) ? 'application/x-ipynb+json' : 'text/plain';
+    let content: string;
+    try {
+      content = await this.fileText(name, async () => (this.uploaded?.name === name ? this.uploaded.raw : null));
+    } catch (error) {
+      this.hooks.message(`Could not save ${name}: ${error instanceof Error ? error.message : String(error)}`);
+      return;
+    }
+    const blob = new Blob([content], { type });
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
     a.download = name;
