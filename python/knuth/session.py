@@ -11,7 +11,7 @@ import sys
 import traceback
 import types
 
-from .artifacts import is_safe_figure_name
+from .artifacts import is_safe_figure_name, unnamed_figure_name
 
 # values.json size guard: a "small serializable" stops being small here.
 MAX_VALUE_JSON = 10_000
@@ -113,24 +113,31 @@ def _assigned_names(tree):
     return list(dict.fromkeys(names))
 
 
-def capture_open_figures(max_figures=None):
+def open_figures(max_figures=None):
     """Display support (Jupyter-inline semantics): render open pyplot
-    figures to SVG and close all of them. A caller may cap the rendered count;
-    named Figure objects survive closing and still persist via artifacts()."""
+    figures to SVG and close all of them, as [(figure, svg)]. A caller may
+    cap the rendered count; named Figure objects survive closing and still
+    persist via artifacts(), and Session.record_drawn keeps the rest."""
     plt = sys.modules.get("matplotlib.pyplot")
     if plt is None:
         return []
-    svgs = []
+    drawn = []
     numbers = plt.get_fignums()
     if max_figures is not None:
         numbers = numbers[:max_figures]
     for num in numbers:
         try:
-            svgs.append(_figure_svg(plt.figure(num)))
+            fig = plt.figure(num)
+            drawn.append((fig, _figure_svg(fig)))
         except Exception:
             pass
     plt.close("all")
-    return svgs
+    return drawn
+
+
+def capture_open_figures(max_figures=None):
+    """open_figures, as the SVGs alone."""
+    return [svg for _, svg in open_figures(max_figures)]
 
 
 def _is_figure(value):
@@ -196,11 +203,36 @@ class Session:
         # figure receipts know which cell touched which figure, and what
         # the run's done event reports as bound.
         self.last_assigned = []
+        # Figures program cells drew that no variable holds, by the name
+        # their drawing gives them ({name: svg}; record_drawn), and those a
+        # contract write found no cell pointing to (artifacts).
+        self.drawn = {}
+        self.unreferenced = set()
 
     def reset(self):
         self.namespace = {"__name__": "__main__"}
         self.scratch_names = set()
         self.last_assigned = []
+        self.drawn = {}
+        self.unreferenced = set()
+
+    def record_drawn(self, figures):
+        """Keep the figures among [(figure, svg)] that no variable holds,
+        for figs/<name>.svg, and return their names in order: what a cell's
+        output block references after its named figures. A named figure
+        persists under its name already (figure_bindings)."""
+        bound = {id(fig) for fig in self.figure_bindings().values()}
+        names = []
+        for fig, svg in figures:
+            if id(fig) in bound:
+                continue
+            name = unnamed_figure_name(svg)
+            self.drawn.pop(name, None)
+            self.drawn[name] = svg
+            self.unreferenced.discard(name)
+            if name not in names:
+                names.append(name)
+        return names
 
     def run(self, code, scratch=False):
         """Execute a cell. Returns (ok, payload): payload is the repr of the
@@ -346,6 +378,8 @@ class Session:
 
     def figure(self, name):
         """Render the figure behind a named variable for the viewer pane."""
+        if name in self.drawn:
+            return {"name": name, "svg": self.drawn[name]}
         if name not in self.namespace:
             return {"name": name, "error": "no such variable"}
         fig = _owning_figure(self.namespace[name])
@@ -398,11 +432,23 @@ class Session:
                 touched.add(by_id[id(fig)])
         return sorted(touched)
 
-    def artifacts(self):
+    def artifacts(self, referenced=None):
         """The folder contract (DESIGN.md auto-persistence): a JSON-safe
-        mirror of the namespace for values.json, and named figures rendered
-        to SVG text for figs/<name>.svg. Underscore names are private;
-        modules and non-serializables (DataFrames included) stay behind."""
+        mirror of the namespace for values.json, and figures as SVG text
+        for figs/<name>.svg — the named ones rendered now, and the unnamed
+        ones cells drew. Underscore names are private; modules and
+        non-serializables (DataFrames included) stay behind.
+
+        `referenced` is the unnamed figures the document's output lines
+        point to, when the caller knows: only those are written, so one a
+        cell no longer shows leaves the folder. It is forgotten the second
+        time it is found unreferenced, not the first: a cell that finished
+        while the caller was asking has drawn a figure its list lacks."""
+        if referenced is not None:
+            stale = {name for name in self.drawn if name not in referenced}
+            for name in stale & self.unreferenced:
+                del self.drawn[name]
+            self.unreferenced = stale & set(self.drawn)
         values = {}
         for name, value in self.namespace.items():
             if (
@@ -424,6 +470,9 @@ class Session:
                 figures[name] = _figure_svg(fig)
             except Exception:
                 pass
+        for name, svg in self.drawn.items():
+            if referenced is None or name in referenced:
+                figures[name] = svg
         return values, figures
 
     def _format_traceback(self, e):

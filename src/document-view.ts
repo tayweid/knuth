@@ -1040,6 +1040,9 @@ export class DocumentView {
       if (chunk.length > available) outputLimitReached = true;
     };
     let named: string[] = [];
+    // The figures no variable holds, by the names their drawings give
+    // them: files like the named ones, but no name for the session.
+    let unnamed: string[] = [];
     let drawn: string[] = [];
     const outcome = await this.kernel.run(
       v.cell.kind === 'scratch' ? scratchCode(v.cell) : cellCode(v.cell),
@@ -1048,9 +1051,10 @@ export class DocumentView {
           appendOutput(chunk);
           v.outEl.textContent = truncate(text, outputLimitReached);
         },
-        onFigures: (svgs, n) => {
+        onFigures: (svgs, n, files) => {
           this.renderFigures(v, svgs);
           named = n;
+          unnamed = files;
           drawn = svgs;
         },
       },
@@ -1078,7 +1082,7 @@ export class DocumentView {
     // an output block; the file must stay byte-identical).
     const shown = truncate(text, outputLimitReached);
     if (!v.isPreamble) {
-      const refs = outcome.ok ? named.map((n) => `figs/${n}.svg`) : [];
+      const refs = outcome.ok ? [...named, ...unnamed].map((n) => `figs/${n}.svg`) : [];
       const stored = [shown, ...refs].filter((s) => s !== '').join('\n');
       setOutput(v.cell, stored === '' ? null : stored);
     }

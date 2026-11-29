@@ -25,6 +25,7 @@ import { plainGrammarFor } from './plain-file.ts';
 import { delimiterFor } from './format/csv.ts';
 import { serializeDocument, type KnuthDocument } from './format/percent.ts';
 import { DEFAULT_DOC_NAME, FileManager, basename, dirname, isCellDocument, isNotebook, isWorkbook } from './file-manager.ts';
+import { figureRefs, unnamedFigures } from './artifacts.ts';
 import { Session } from './session.ts';
 import { attachScrollRail } from './scroll-rail.ts';
 import { cellMarks } from './rail-marks.ts';
@@ -822,9 +823,13 @@ async function notebookText(raw: string): Promise<ConvertResult | null> {
   await whenReady();
   return kernel.convert(raw);
 }
-async function notebookJson(text: string, base: string | null): Promise<ConvertResult | null> {
+async function notebookJson(
+  text: string,
+  base: string | null,
+  figures?: Record<string, string>,
+): Promise<ConvertResult | null> {
   await whenReady();
-  return kernel.toNotebook(text, base);
+  return kernel.toNotebook(text, base, figures);
 }
 
 interface ShellFile {
@@ -863,7 +868,15 @@ async function shellOpen(path: string): Promise<DocumentResult | null> {
 async function shellSave(path: string, text: string): Promise<SavedResult | null> {
   if (isNotebook(path)) {
     const now = await askShell<ShellFile>({ type: 'read', path });
-    const made = await notebookJson(text, now && !now.error && typeof now.text === 'string' ? now.text : null);
+    // A notebook holds its figures inside itself: the figs/ files its
+    // output lines name, once the folder has them (as files.py reads them).
+    await foldersWritten();
+    const figures: Record<string, string> = {};
+    for (const ref of figureRefs(text)) {
+      const svg = await shellIO.read(`${dirname(path)}/${ref}`);
+      if (svg !== null) figures[ref] = svg;
+    }
+    const made = await notebookJson(text, now && !now.error && typeof now.text === 'string' ? now.text : null, figures);
     if (!made) return null; // Python is still loading: the next change retries
     if (typeof made.text !== 'string') return { error: made.error ?? 'the notebook could not be written' };
     text = made.text;
@@ -906,7 +919,12 @@ const files = filesViaShell
         isWorkbook(path) || isNotebook(path)
           ? openByEngine(path, sheet)
           : opensViaShell ? shellOpen(path) : kernel.openPath(path),
-      save: (path: string, text: string) => kernel.savePath(path, text),
+      save: async (path: string, text: string) => {
+        // The engine puts a notebook's figures in from figs/ (files.py):
+        // let the folder's write after a run land first.
+        if (isNotebook(path)) await foldersWritten();
+        return kernel.savePath(path, text);
+      },
       stat: (path: string) => kernel.statPath(path),
       rename: (path: string, name: string) => kernel.renamePath(path, name),
     };
@@ -926,11 +944,15 @@ const shellIO: PathIO = {
   },
 };
 
+/** The unnamed figures the document's output lines still name: what a
+ *  write of the folder keeps of them (session.py, artifacts). */
+const shownFigures = () => unnamedFigures(serializeDocument(docView.doc));
+
 async function persistContract(): Promise<PersistedResult | null> {
-  if (!filesViaShell) return kernel.persist();
+  if (!filesViaShell) return kernel.persist(shownFigures());
   const root = fileManager.root;
   if (!root) return null;
-  const artifacts = await kernel.artifacts();
+  const artifacts = await kernel.artifacts(shownFigures());
   if (!artifacts) return null;
   try {
     await writeContract(root, artifacts.values, artifacts.figures, shellIO);
@@ -955,6 +977,11 @@ let folderOfferAt = 0;
  *  report of a run waits for (below). */
 let artifactsSettled: Promise<void> = Promise.resolve();
 let artifactsLanded: (() => void) | null = null;
+/** The folder's write a run has scheduled, landed — or five seconds, when
+ *  it waits behind a cell still running. */
+function foldersWritten(): Promise<unknown> {
+  return Promise.race([artifactsSettled, new Promise((resolve) => setTimeout(resolve, 5000))]);
+}
 function scheduleArtifacts(write: () => Promise<unknown>) {
   clearTimeout(artifactsTimer);
   if (!artifactsLanded) {
@@ -998,7 +1025,7 @@ function syncArtifacts() {
     return;
   }
   scheduleArtifacts(async () => {
-    const artifacts = await kernel.artifacts();
+    const artifacts = await kernel.artifacts(shownFigures());
     if (artifacts) await fileManager.writeArtifacts(artifacts.values, artifacts.figures);
   });
 }

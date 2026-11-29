@@ -178,7 +178,9 @@ export type ServerEvent =
   | { type: 'incompatible'; protocol: number }
   | { type: 'ready'; resumed?: boolean; id?: number }
   | { type: 'stream'; id: number; which: StreamWhich; text: string }
-  | { type: 'figures'; id: number; svgs: string[]; named: string[] }
+  // `named`: the figures the run's variables hold, for figs/<name>.svg;
+  // `drawn`: the names its drawings give the ones no variable holds.
+  | { type: 'figures'; id: number; svgs: string[]; named: string[]; drawn?: string[] }
   // `bound`: the run's receipt — an entry per name the cell bound, in its
   // order (docs/SESSION.md). Optional: an older engine omits it.
   | { type: 'done'; id: number; result: string | null; bound?: NamespaceVar[] }
@@ -274,7 +276,8 @@ export function parseServerEvent(value: unknown): ServerEvent | null {
       return isRequestId(event.id) && (event.which === 'stdout' || event.which === 'stderr') &&
         typeof event.text === 'string' ? event as ServerEvent : null;
     case 'figures':
-      return isRequestId(event.id) && isStringArray(event.svgs) && isStringArray(event.named)
+      return isRequestId(event.id) && isStringArray(event.svgs) && isStringArray(event.named) &&
+        (event.drawn === undefined || isStringArray(event.drawn))
         ? event as ServerEvent : null;
     case 'done':
       return isRequestId(event.id) && (event.result === null || typeof event.result === 'string') &&

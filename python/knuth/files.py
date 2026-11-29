@@ -15,8 +15,16 @@ import os
 from pathlib import Path
 
 from . import env, workbook
+from .artifacts import figure_refs
 from .ipynb import document_to_notebook, is_notebook, notebook_text
-from .limits import MAX_DOCUMENT_BYTES, MAX_NOTEBOOK_BYTES, MAX_PATH_CHARS, MAX_WORKBOOK_BYTES
+from .limits import (
+    MAX_DOCUMENT_BYTES,
+    MAX_FIGURE_BYTES,
+    MAX_NOTEBOOK_BYTES,
+    MAX_PATH_CHARS,
+    MAX_WORKBOOK_BYTES,
+)
+from .percent import OUTPUT_PREFIX
 from .contract import atomic_write
 
 
@@ -113,7 +121,7 @@ def save_document(value, text):
     if is_notebook(path):
         # Written into the notebook that is there, which keeps what the
         # page never held: ids, metadata, and outputs nothing has redone.
-        text = document_to_notebook(text, _read_text(path))
+        text = document_to_notebook(text, _read_text(path), _figures_beside(path, text))
     elif not path.exists() and path.suffix.lower() == ".py":
         # A new document gets its environment header (ENVIRONMENT.md). The
         # reply carries the lines so the page splices them into its copy.
@@ -129,6 +137,22 @@ def save_document(value, text):
     return reply
 
 
+def _figures_beside(path, text):
+    """The figure files a document's output lines name, read from its
+    folder: {"figs/<name>.svg": SVG text} for those that are there. A
+    notebook holds its figures inside itself, so its save puts them in."""
+    found = {}
+    for line in text.split("\n"):
+        if not line.startswith(OUTPUT_PREFIX):
+            continue
+        for ref in figure_refs([line[len(OUTPUT_PREFIX):]]):
+            if ref not in found:
+                svg = _read_text(path.parent / ref)
+                if svg is not None and len(svg.encode("utf-8")) <= MAX_FIGURE_BYTES:
+                    found[ref] = svg
+    return found
+
+
 def _read_text(path):
     """A file's text, or None when it is not there to read."""
     try:
@@ -137,14 +161,15 @@ def _read_text(path):
         return None
 
 
-def document_text(value):
+def document_text(value, kept=True):
     """The text the page holds for the document at a path: a notebook's
-    cells as percent text, any other file's own. None when unreadable."""
+    cells as percent text, any other file's own. None when unreadable.
+    `kept` off: without the lines for what only the notebook holds."""
     text = _read_text(Path(value))
     if text is None or not is_notebook(value):
         return text
     try:
-        return notebook_text(text)
+        return notebook_text(text, kept)
     except ValueError:
         return None
 
@@ -181,7 +206,7 @@ def rename_document(value, name):
     if is_notebook(path) != is_notebook(target):
         # A name that changes what the file is (a.ipynb to a.py, or back)
         # rewrites it as that, rather than leaving JSON under a .py name.
-        text = document_text(path)
+        text = document_text(path, kept=is_notebook(target))
         if text is None:
             return {"error": f"{path.name} could not be read"}
         saved = save_document(str(target), text)

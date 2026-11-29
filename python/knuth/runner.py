@@ -37,7 +37,7 @@ from .percent import (
     set_output,
     set_scratch_code,
 )
-from .session import Session
+from .session import Session, open_figures
 
 # Stored-output cap — the same policy as the app (DESIGN.md).
 MAX_OUTPUT_LINES = 40
@@ -142,6 +142,10 @@ def run_file(file, echo=print):
             with redirect_stdout(buf), redirect_stderr(buf):
                 ok, payload = session.run(code)
             text = buf.getvalue()
+            # As in the app: the cell's figures are closed with it, and the
+            # ones no variable holds are kept under their drawing's name.
+            figures = open_figures()
+            drawn = session.record_drawn(figures) if ok and cell is not None else []
             if payload is not None:
                 if text and not text.endswith("\n"):
                     text += "\n"
@@ -153,7 +157,7 @@ def run_file(file, echo=print):
                     # the same lines the app writes, byte-stable across runs.
                     refs = [
                         f"figs/{n}.svg"
-                        for n in session.figure_receipts(session.last_assigned)
+                        for n in [*session.figure_receipts(session.last_assigned), *drawn]
                     ]
                     stored = "\n".join(s for s in [stored, *refs] if s)
                 set_output(cell, stored if stored else None)

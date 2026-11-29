@@ -464,3 +464,62 @@ def test_modules_beside_the_document_import_wherever_the_run_starts(
     values = json.loads((project / "values.json").read_text())
     assert values["answer"] == 42 and values["stray"] is False, values
     assert sys.path == before, "the document's folder is on sys.path for the run only"
+
+
+def test_an_unnamed_figure_is_a_file_named_for_its_drawing(tmp_path):
+    import hashlib
+    import re
+
+    document = tmp_path / "plots.py"
+    document.write_text(
+        "# %%\n"
+        "import matplotlib\n"
+        "matplotlib.use('Agg')\n"
+        "import matplotlib.pyplot as plt\n"
+        "named = plt.figure()\n"
+        "\n"
+        "# %%\n"
+        "plt.plot([1, 2, 3])\n"
+        "print('drawn')\n"
+        "\n"
+        "# %% scratch\n"
+        "#| plt.plot([9, 9])\n"
+    )
+    assert run_file(document, echo=lambda _line: None) == 0
+    text = document.read_text()
+    refs = re.findall(r"^#-> (figs/fig-[0-9a-f]{8}\.svg)$", text, re.M)
+    assert len(refs) == 1, text
+    # Under the cell that drew it, after what it printed.
+    assert f"print('drawn')\n#-> drawn\n#-> {refs[0]}\n" in text
+    svg = (tmp_path / refs[0]).read_text()
+    assert refs[0] == "figs/fig-" + hashlib.sha256(svg.encode()).hexdigest()[:8] + ".svg"
+    assert owned_figure_names((tmp_path / MANIFEST_NAME).read_text()) == {"named", refs[0][5:-4]}
+
+    # The same drawing is the same name and the same bytes.
+    assert run_file(document, echo=lambda _line: None) == 0
+    assert document.read_text() == text and (tmp_path / refs[0]).read_text() == svg
+
+    # Another drawing is another name, and the old file goes.
+    document.write_text(document.read_text().replace("[1, 2, 3]", "[3, 2, 1]"))
+    assert run_file(document, echo=lambda _line: None) == 0
+    new = re.findall(r"^#-> (figs/fig-[0-9a-f]{8}\.svg)$", document.read_text(), re.M)
+    assert len(new) == 1 and new != refs
+    assert (tmp_path / new[0]).exists() and not (tmp_path / refs[0]).exists()
+    assert (tmp_path / "figs" / "named.svg").exists()
+
+
+def test_the_session_writes_only_the_unnamed_figures_a_cell_still_shows():
+    from knuth.session import Session
+
+    session = Session()
+    one, two = "fig-00000001", "fig-00000002"
+    session.drawn = {one: "<svg>1</svg>", two: "<svg>2</svg>"}
+    # No list: everything drawn (knuth run, where every cell's lines are new).
+    assert set(session.artifacts()[1]) == {one, two}
+    # A list: only what it names is written; the other waits one more
+    # write before it is forgotten, in case its cell's lines were not in yet.
+    assert set(session.artifacts({one})[1]) == {one}
+    assert set(session.artifacts({one, two})[1]) == {one, two}
+    assert set(session.artifacts({one})[1]) == {one} and two in session.drawn
+    assert set(session.artifacts({one})[1]) == {one} and two not in session.drawn
+    assert session.figure(one) == {"name": one, "svg": "<svg>1</svg>"}

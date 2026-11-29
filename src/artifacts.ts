@@ -29,8 +29,43 @@ export function isSafeFigureName(name: string): boolean {
   );
 }
 
+/** A figure no variable holds, named for its drawing by the engine
+ *  (artifacts.py): "fig-" and eight hex digits of its SVG's SHA-256. */
+const UNNAMED = /^fig-[0-9a-f]{8}$/;
+
+export function isUnnamedFigureName(name: string): boolean {
+  return UNNAMED.test(name);
+}
+
+/** Whether figs/<name>.svg is a file Knuth writes: a figure a variable
+ *  names, or an unnamed one's. */
+export function isFigureName(name: string): boolean {
+  return isUnnamedFigureName(name) || isSafeFigureName(name);
+}
+
+/** The figs/<name>.svg paths a document's output lines name, in order,
+ *  each once (artifacts.py's figure_refs, over the whole text). */
+export function figureRefs(text: string): string[] {
+  const refs: string[] = [];
+  for (const line of text.split('\n')) {
+    if (!line.startsWith('#->')) continue;
+    const ref = line.slice(3).trim();
+    const name = /^figs\/([^/\\]+)\.svg$/.exec(ref)?.[1];
+    if (name !== undefined && isFigureName(name) && !refs.includes(ref)) refs.push(ref);
+  }
+  return refs;
+}
+
+/** The unnamed figures among them, by name: what a contract write is
+ *  told the document still shows, so the rest leave the folder. */
+export function unnamedFigures(text: string): string[] {
+  return figureRefs(text)
+    .map((ref) => ref.slice('figs/'.length, -'.svg'.length))
+    .filter(isUnnamedFigureName);
+}
+
 export function figurePath(name: string): string {
-  if (!isSafeFigureName(name)) {
+  if (!isFigureName(name)) {
     throw new Error(`unsafe figure artifact name: ${JSON.stringify(name)}`);
   }
   return `figs/${name}.svg`;
@@ -38,7 +73,8 @@ export function figurePath(name: string): string {
 
 export function manifestText(names: string[]): string {
   return (
-    JSON.stringify({ version: MANIFEST_VERSION, figures: names.map(figurePath) }, null, 2) + '\n'
+    // Sorted as paths, as artifacts.py does: "fig-…" sorts before "fig".
+    JSON.stringify({ version: MANIFEST_VERSION, figures: names.map(figurePath).sort() }, null, 2) + '\n'
   );
 }
 
@@ -57,7 +93,7 @@ export function parseOwnedFigureNames(raw: string): Set<string> {
         return new Set();
       }
       const name = path.slice('figs/'.length, -'.svg'.length);
-      if (!isSafeFigureName(name) || path !== `figs/${name}.svg`) return new Set();
+      if (!isFigureName(name) || path !== `figs/${name}.svg`) return new Set();
       names.add(name);
     }
     return names;

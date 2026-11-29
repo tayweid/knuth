@@ -21,7 +21,7 @@ import type {
   StatResult,
   WorkbookSheet,
 } from './kernel/kernel.ts';
-import { ARTIFACT_MANIFEST, isSafeFigureName, manifestText, parseOwnedFigureNames } from './artifacts.ts';
+import { ARTIFACT_MANIFEST, isFigureName, manifestText, parseOwnedFigureNames } from './artifacts.ts';
 import { findHeader, spliceHeader } from './header.ts';
 import { TEXT_EXTENSIONS } from './plain-file.ts';
 
@@ -1285,7 +1285,7 @@ export class FileManager {
       const collisionKeys = new Set<string>();
       for (const name of names) {
         const collisionKey = name.toLocaleLowerCase('en-US');
-        if (!isSafeFigureName(name) || collisionKeys.has(collisionKey)) {
+        if (!isFigureName(name) || collisionKeys.has(collisionKey)) {
           throw new Error(`unsafe or colliding figure artifact name: ${JSON.stringify(name)}`);
         }
         collisionKeys.add(collisionKey);

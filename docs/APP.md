@@ -72,9 +72,17 @@ engine path), so nothing else in the page knows the difference. A save
 merges into the notebook on disk: every cell keeps its id and metadata,
 an unchanged cell keeps its source bytes and its outputs (images too), and
 a notebook nobody edited is written back byte for byte. A cell Knuth ran
-since carries its output lines as one stdout stream. Not yet: the figures
-Knuth draws are not written into the notebook, so a cell re-run here loses
-its image there. The packages header is the notebook's hidden first cell
+since carries its output lines as one stdout stream, then its figures as
+SVG images ("we would need figures added too", the same day): the
+`figs/<name>.svg` files its output lines name, read from the notebook's
+folder at save, which is where every Knuth document's figures already are
+(unnamed ones too, since the same day: DESIGN.md). Nothing about figures
+travels with the save. A cell whose figure file is not there keeps the image it
+has. An image another editor left is kept but not drawn under its cell;
+the cell's output lines say so ("image kept in the notebook; run the cell
+to draw it here"), which makes the lines say everything the outputs hold:
+run or clear the cell and the lines are replaced, and the image with them
+("this seems kinda annoying", of an image that outlived a re-run). The packages header is the notebook's hidden first cell
 (where uv and juv keep it); uv never reads the notebook itself, the
 session's scratch environment stands in (ENVIRONMENT.md). Renaming
 `a.ipynb` to `a.py`, or back, rewrites the file as the other kind.

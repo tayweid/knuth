@@ -96,8 +96,8 @@ chevron, turns that off for one document, and a Save button shows beside
 its name.
 
 Have notebooks? A `.ipynb` opens like any other document and saves back
-into itself: cells you did not touch keep their outputs, and Jupyter still
-opens it. Lines Jupyter runs but Python does not (`%matplotlib inline`,
+into itself: cells you did not run keep their outputs, cells you ran get
+their printed output and figures, and Jupyter still opens it. Lines Jupyter runs but Python does not (`%matplotlib inline`,
 `!pip install …`) show as `#% ` comments and go back as they were. To leave
 notebooks behind instead, `knuth import *.ipynb` turns a whole folder into
 `.py` documents, or rename one from `.ipynb` to `.py`.
@@ -110,6 +110,9 @@ folder:
 - Numbers, strings, lists and dicts go into `values.json`.
 - A matplotlib figure goes to `figs/` under its name:
   `growth, ax = plt.subplots()` makes `figs/growth.svg`.
+- A figure you did not name (a bare `plt.plot(...)`) goes there too, named
+  for its drawing: `figs/fig-3a9c1e07.svg`, the same name while the plot
+  is the same. Name a figure when something else needs to find it.
 
 Underscore names and scratch cells are left out. A paper in Typst or Plass
 reads these files directly, so the whole build is one line, with neither

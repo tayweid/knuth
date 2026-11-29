@@ -40,6 +40,8 @@ def test_open_refuses_binary_and_oversized_files(tmp_path):
     assert "larger than" in files.open_document(str(huge))["error"]
 
 
+from knuth.ipynb import KEPT_IMAGE
+
 NOTEBOOK = json.dumps({
     "cells": [{
         "cell_type": "code", "execution_count": 1, "id": "a1", "metadata": {},
@@ -57,7 +59,7 @@ def test_a_notebook_opens_as_itself_and_saves_into_itself(tmp_path):
     notebook.write_text(NOTEBOOK)
     reply = files.open_document(str(notebook))
     assert reply["path"] == str(notebook) and reply["name"] == "nb.ipynb"
-    assert reply["text"] == "# %%\nx = 1\n"
+    assert reply["text"] == f"# %%\nx = 1\n#-> {KEPT_IMAGE}\n"
     assert reply["modified"] == int(notebook.stat().st_mtime * 1000)
     assert "unsaved" not in reply
     assert not (tmp_path / "nb.py").exists()
@@ -72,7 +74,7 @@ def test_a_notebook_opens_as_itself_and_saves_into_itself(tmp_path):
     cells = json.loads(notebook.read_text())["cells"]
     assert cells[0] == json.loads(NOTEBOOK)["cells"][0]
     assert cells[1]["cell_type"] == "markdown" and cells[1]["source"] == ["Note"]
-    assert files.open_document(str(notebook))["text"] == "# %%\nx = 1\n\n# %% [markdown]\n# Note\n"
+    assert files.open_document(str(notebook))["text"] == f"# %%\nx = 1\n#-> {KEPT_IMAGE}\n\n# %% [markdown]\n# Note\n"
 
 
 def test_a_new_notebook_is_written_as_one(tmp_path):

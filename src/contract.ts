@@ -8,7 +8,7 @@
 
 import {
   ARTIFACT_MANIFEST,
-  isSafeFigureName,
+  isFigureName,
   manifestText,
   parseOwnedFigureNames,
 } from './artifacts.ts';
@@ -32,7 +32,7 @@ export async function writeContract(
   const collisions = new Set<string>();
   for (const name of names) {
     const key = name.toLocaleLowerCase('en-US');
-    if (!isSafeFigureName(name) || collisions.has(key)) {
+    if (!isFigureName(name) || collisions.has(key)) {
       throw new Error(`unsafe or colliding figure artifact name: ${JSON.stringify(name)}`);
     }
     collisions.add(key);

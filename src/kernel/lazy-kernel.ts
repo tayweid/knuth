@@ -72,8 +72,8 @@ export class LazyKernel implements Kernel {
     return (await (await this.real())?.namespace()) ?? [];
   }
 
-  async artifacts(): Promise<Artifacts | null> {
-    return (await (await this.real())?.artifacts()) ?? null;
+  async artifacts(shown?: string[]): Promise<Artifacts | null> {
+    return (await (await this.real())?.artifacts(shown)) ?? null;
   }
 
   async table(name: string, offset?: number, limit?: number): Promise<TableWindow | null> {
@@ -88,8 +88,8 @@ export class LazyKernel implements Kernel {
     return (await (await this.real())?.convert(text)) ?? null;
   }
 
-  async toNotebook(text: string, base: string | null): Promise<ConvertResult | null> {
-    return (await (await this.real())?.toNotebook(text, base)) ?? null;
+  async toNotebook(text: string, base: string | null, figures?: Record<string, string>): Promise<ConvertResult | null> {
+    return (await (await this.real())?.toNotebook(text, base, figures)) ?? null;
   }
 
   async openPath(path: string, sheet?: string): Promise<DocumentResult | null> {
@@ -108,8 +108,8 @@ export class LazyKernel implements Kernel {
     return (await (await this.real())?.renamePath(path, name)) ?? null;
   }
 
-  async persist(): Promise<PersistedResult | null> {
-    return (await (await this.real())?.persist()) ?? null;
+  async persist(shown?: string[]): Promise<PersistedResult | null> {
+    return (await (await this.real())?.persist(shown)) ?? null;
   }
 
   async complete(code: string, offset: number): Promise<CompletionsResult | null> {

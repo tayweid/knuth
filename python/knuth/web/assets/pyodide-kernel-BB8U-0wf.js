@@ -1,10 +1,12 @@
-import{c as e,i as t}from"./index-qPfdz903.js";var n=/^\s*#%?\s*[%!]\s*pip\s+install\s+(.+?)\s*$/;function r(e){let t=[];for(let r of e.split(`
+import{c as e,i as t}from"./index-DxY0-F5b.js";var n=/^\s*#%?\s*[%!]\s*pip\s+install\s+(.+?)\s*$/;function r(e){let t=[];for(let r of e.split(`
 `)){let e=n.exec(r);if(e)for(let n of e[1].split(/\s+/))n&&!n.startsWith(`-`)&&!t.includes(n)&&t.push(n)}return t}var i=`from .session import Session
 
 __all__ = ["Session"]
 `,a=`"""Safe names and ownership metadata for generated project artifacts."""
 
+import hashlib
 import json
+import re
 import unicodedata
 
 
@@ -34,8 +36,40 @@ def is_safe_figure_name(name):
     )
 
 
+# A figure no variable holds is named for its drawing (DESIGN.md): "fig-"
+# and the first eight hex digits of its SVG's SHA-256. The same drawing is
+# the same bytes (session.py, _figure_svg), so the same name; and no
+# variable can be spelled with a hyphen, so it never meets a named one.
+_UNNAMED = re.compile(r"fig-[0-9a-f]{8}")
+FIGURE_REF = re.compile(r"figs/([^/\\\\]+)\\.svg")
+
+
+def unnamed_figure_name(svg):
+    return "fig-" + hashlib.sha256(svg.encode("utf-8")).hexdigest()[:8]
+
+
+def is_unnamed_figure_name(name):
+    return isinstance(name, str) and _UNNAMED.fullmatch(name) is not None
+
+
+def is_figure_name(name):
+    """Whether figs/<name>.svg is a file Knuth writes: a figure a variable
+    names, or an unnamed one's."""
+    return is_unnamed_figure_name(name) or is_safe_figure_name(name)
+
+
+def figure_refs(lines):
+    """The figs/<name>.svg paths among a cell's output text lines, in order."""
+    refs = []
+    for line in lines:
+        match = FIGURE_REF.fullmatch(line.strip())
+        if match and is_figure_name(match.group(1)):
+            refs.append(line.strip())
+    return refs
+
+
 def figure_path(name):
-    if not is_safe_figure_name(name):
+    if not is_figure_name(name):
         raise ValueError(f"unsafe figure artifact name: {name!r}")
     return f"figs/{name}.svg"
 
@@ -65,7 +99,7 @@ def owned_figure_names(raw):
         if not isinstance(path, str) or not path.startswith("figs/") or not path.endswith(".svg"):
             return set()
         name = path[len("figs/") : -len(".svg")]
-        if not is_safe_figure_name(name) or figure_path(name) != path:
+        if not is_figure_name(name) or figure_path(name) != path:
             return set()
         names.add(name)
     return names
@@ -941,7 +975,11 @@ Reading (a notebook cell -> a percent cell):
 - a first code cell holding a PEP 723 block (\`# /// script\`, where uv and
   juv keep a notebook's packages) -> the document's preamble.
 - text outputs (streams, a result's text/plain, an error's name) -> the
-  cell's "#->" output lines.
+  cell's "#->" output lines. An image or other display another editor
+  left, which the page does not show, is a line saying so (KEPT_IMAGE):
+  the cell's output lines then say everything its outputs hold, so
+  running or clearing the cell here, which replaces the lines, replaces
+  the image too.
 
 Writing merges into the notebook already on disk rather than replacing it:
 cells are matched to the ones they came from, and a matched cell keeps its
@@ -949,7 +987,9 @@ id, its metadata, and, while its output lines still say what its outputs
 do, its outputs (images included) and execution count. A cell whose source
 is unchanged keeps its source bytes too, so saving a notebook nobody
 touched changes nothing in it. A cell Knuth ran since gets its output
-lines as one stdout stream. A scratch cell is a raw cell (Jupyter does not
+lines as one stdout stream, and after it the figures those lines name
+(\`figs/<name>.svg\`, the files every Knuth document's figures are) as SVG
+images, when the writer can read them (\`figures\`). A scratch cell is a raw cell (Jupyter does not
 run it either) that remembers its marker in \`metadata.knuth.marker\`, as
 does any cell whose marker says more than its kind.
 """
@@ -962,6 +1002,7 @@ import re
 import uuid
 
 from . import env
+from .artifacts import figure_refs
 from .percent import (
     MARKER,
     OUTPUT_PREFIX,
@@ -983,6 +1024,11 @@ HIDDEN = {"jupyter": {"source_hidden": True}}
 # Output lines are a receipt, not a log: the same bound \`knuth run\` keeps.
 MAX_OUTPUT_LINES = 40
 _ANSI = re.compile(r"\\x1b\\[[0-9;]*[A-Za-z]")
+# The output line for a display the notebook holds and the page does not show.
+KEPT_IMAGE = "(image kept in the notebook; run the cell to draw it here)"
+KEPT_OUTPUT = "(output kept in the notebook; run the cell to see it here)"
+# How a figure Knuth embedded is told from one another editor drew.
+OURS = {"knuth": {"figure": True}}
 
 
 def is_notebook(path):
@@ -1061,8 +1107,10 @@ def _text(value):
     return value if isinstance(value, str) else ""
 
 
-def _receipt(outputs):
-    """A code cell's outputs as the text of its output lines, or None."""
+def _receipt(outputs, kept=True):
+    """A code cell's outputs as the text of its output lines, or None.
+    \`kept\` off leaves out the lines for displays the notebook keeps: for
+    text that is leaving the notebook (knuth import, a rename to .py)."""
     parts = []
     for output in outputs if isinstance(outputs, list) else []:
         if not isinstance(output, dict):
@@ -1075,12 +1123,40 @@ def _receipt(outputs):
             parts.append(_text(data.get("text/plain")) if isinstance(data, dict) else "")
         elif kind == "error":
             parts.append(f"{_text(output.get('ename'))}: {_text(output.get('evalue'))}")
+        elif kind == "display_data" and kept and output.get("metadata") != OURS:
+            data = output.get("data") if isinstance(output.get("data"), dict) else {}
+            parts.append(KEPT_IMAGE if any(str(mime).startswith("image/") for mime in data) else KEPT_OUTPUT)
     text = ""
     for part in parts:
         if text and part and not text.endswith("\\n"):
             text += "\\n"
         text += part
     return _trim(_ANSI.sub("", text))
+
+
+def _figure_output(svg):
+    return {
+        "data": {"image/svg+xml": svg.splitlines(keepends=True), "text/plain": ["<Figure>"]},
+        "metadata": {"knuth": {"figure": True}},
+        "output_type": "display_data",
+    }
+
+
+def _drawn(outputs):
+    """The SVG figures a cell's outputs are, in order: what Knuth wrote for
+    a run. None when it shows anything else (a PNG, a table as HTML), which
+    only another editor's run left there."""
+    svgs = []
+    for output in outputs if isinstance(outputs, list) else []:
+        if not isinstance(output, dict) or output.get("output_type") not in {"display_data", "execute_result"}:
+            continue
+        data = output.get("data") if isinstance(output.get("data"), dict) else {}
+        shown = set(data) - {"text/plain"}
+        if output["output_type"] == "display_data" and shown == {"image/svg+xml"} and output.get("metadata") == OURS:
+            svgs.append(_text(data["image/svg+xml"]))
+        elif shown or output["output_type"] == "display_data":
+            return None
+    return svgs
 
 
 def _trim(text):
@@ -1109,7 +1185,7 @@ def _knuth_marker(raw, kinds):
     return marker if kind in kinds else None
 
 
-def _read_cell(raw):
+def _read_cell(raw, kept=True):
     """One notebook cell as (percent Cell without separators, receipt text,
     lines commented out). Raises ValueError for an unknown cell."""
     if not isinstance(raw, dict):
@@ -1119,7 +1195,7 @@ def _read_cell(raw):
     if kind == "code":
         source, commented = _code_lines(lines)
         marker = _knuth_marker(raw, {"program"}) or MARKERS["code"]
-        return Cell("program", marker, source), _receipt(raw.get("outputs")), commented
+        return Cell("program", marker, source), _receipt(raw.get("outputs"), kept), commented
     if kind == "markdown":
         marker = _knuth_marker(raw, {"text"}) or MARKERS["markdown"]
         return Cell("text", marker, _prose_lines(lines)), None, 0
@@ -1165,8 +1241,8 @@ def _load(text):
     return data
 
 
-def notebook_to_document(text):
-    """Parse .ipynb JSON into a percent Document.
+def notebook_to_document(text, kept=True):
+    """Parse .ipynb JSON into a percent Document (\`kept\`: _receipt).
 
     Returns (document, commented) where commented counts the lines that
     had to be commented out. Raises ValueError for anything that is not
@@ -1181,7 +1257,7 @@ def notebook_to_document(text):
         cells = cells[1:]
     receipts = []
     for raw in cells:
-        cell, receipt, count = _read_cell(raw)
+        cell, receipt, count = _read_cell(raw, kept)
         commented += count
         doc.cells.append(cell)
         receipts.append(receipt)
@@ -1200,9 +1276,9 @@ def notebook_to_document(text):
     return doc, commented
 
 
-def notebook_text(text):
+def notebook_text(text, kept=True):
     """A notebook as the document text the page edits."""
-    return serialize_document(notebook_to_document(text)[0])
+    return serialize_document(notebook_to_document(text, kept)[0])
 
 
 # --- a notebook, written ----------------------------------------------------
@@ -1293,10 +1369,23 @@ def _pairs(old_keys, new_keys):
     return pairs
 
 
-def document_to_notebook(text, base=None):
+def document_to_notebook(text, base=None, figures=None):
     """Document text as .ipynb JSON, merged into \`base\` (the notebook's
-    current JSON) when that is a notebook; a new notebook otherwise."""
+    current JSON) when that is a notebook; a new notebook otherwise.
+
+    \`figures\` is the figure files beside the document that its output
+    lines name and the writer could read: {"figs/<name>.svg": SVG text}.
+    A cell whose figures are all there has outputs ending in exactly
+    those; a cell that names none, or one that is missing (the folder not
+    written yet, a figure from an earlier session), keeps whatever images
+    its outputs had."""
     doc = parse_document(text)
+    drawn = {}
+    if isinstance(figures, dict):
+        for cell in doc.cells:
+            refs = figure_refs((_output_text(cell) or "").split("\\n"))
+            if refs and all(isinstance(figures.get(ref), str) for ref in refs):
+                drawn[id(cell)] = [figures[ref] for ref in refs]
     try:
         data = _load(base) if isinstance(base, str) else None
     except ValueError:
@@ -1363,13 +1452,18 @@ def document_to_notebook(text, base=None):
             before_receipt = old_receipts[before]
         if kind == "code" and cell.kind != "preamble":
             receipt = _output_text(cell)
-            if receipt != before_receipt:
+            svgs = drawn.get(id(cell))
+            same = receipt == before_receipt and (
+                svgs is None or (raw is not None and _drawn(raw.get("outputs")) == svgs)
+            )
+            if not same:
                 out["execution_count"] = None
                 out["outputs"] = [] if receipt is None else [{
                     "name": "stdout",
                     "output_type": "stream",
                     "text": [line + "\\n" for line in receipt.split("\\n")],
                 }]
+                out["outputs"] += [_figure_output(svg) for svg in svgs or []]
         written.append(out)
     data["cells"] = written
 
@@ -1403,7 +1497,7 @@ def import_files(files, echo=print):
             failed = True
             continue
         try:
-            doc, commented = notebook_to_document(path.read_text(encoding="utf-8"))
+            doc, commented = notebook_to_document(path.read_text(encoding="utf-8"), kept=False)
         except ValueError as error:
             echo(f"knuth import: {path.name}: {error}")
             failed = True
@@ -1614,7 +1708,7 @@ import sys
 import traceback
 import types
 
-from .artifacts import is_safe_figure_name
+from .artifacts import is_safe_figure_name, unnamed_figure_name
 
 # values.json size guard: a "small serializable" stops being small here.
 MAX_VALUE_JSON = 10_000
@@ -1716,24 +1810,31 @@ def _assigned_names(tree):
     return list(dict.fromkeys(names))
 
 
-def capture_open_figures(max_figures=None):
+def open_figures(max_figures=None):
     """Display support (Jupyter-inline semantics): render open pyplot
-    figures to SVG and close all of them. A caller may cap the rendered count;
-    named Figure objects survive closing and still persist via artifacts()."""
+    figures to SVG and close all of them, as [(figure, svg)]. A caller may
+    cap the rendered count; named Figure objects survive closing and still
+    persist via artifacts(), and Session.record_drawn keeps the rest."""
     plt = sys.modules.get("matplotlib.pyplot")
     if plt is None:
         return []
-    svgs = []
+    drawn = []
     numbers = plt.get_fignums()
     if max_figures is not None:
         numbers = numbers[:max_figures]
     for num in numbers:
         try:
-            svgs.append(_figure_svg(plt.figure(num)))
+            fig = plt.figure(num)
+            drawn.append((fig, _figure_svg(fig)))
         except Exception:
             pass
     plt.close("all")
-    return svgs
+    return drawn
+
+
+def capture_open_figures(max_figures=None):
+    """open_figures, as the SVGs alone."""
+    return [svg for _, svg in open_figures(max_figures)]
 
 
 def _is_figure(value):
@@ -1799,11 +1900,36 @@ class Session:
         # figure receipts know which cell touched which figure, and what
         # the run's done event reports as bound.
         self.last_assigned = []
+        # Figures program cells drew that no variable holds, by the name
+        # their drawing gives them ({name: svg}; record_drawn), and those a
+        # contract write found no cell pointing to (artifacts).
+        self.drawn = {}
+        self.unreferenced = set()
 
     def reset(self):
         self.namespace = {"__name__": "__main__"}
         self.scratch_names = set()
         self.last_assigned = []
+        self.drawn = {}
+        self.unreferenced = set()
+
+    def record_drawn(self, figures):
+        """Keep the figures among [(figure, svg)] that no variable holds,
+        for figs/<name>.svg, and return their names in order: what a cell's
+        output block references after its named figures. A named figure
+        persists under its name already (figure_bindings)."""
+        bound = {id(fig) for fig in self.figure_bindings().values()}
+        names = []
+        for fig, svg in figures:
+            if id(fig) in bound:
+                continue
+            name = unnamed_figure_name(svg)
+            self.drawn.pop(name, None)
+            self.drawn[name] = svg
+            self.unreferenced.discard(name)
+            if name not in names:
+                names.append(name)
+        return names
 
     def run(self, code, scratch=False):
         """Execute a cell. Returns (ok, payload): payload is the repr of the
@@ -1949,6 +2075,8 @@ class Session:
 
     def figure(self, name):
         """Render the figure behind a named variable for the viewer pane."""
+        if name in self.drawn:
+            return {"name": name, "svg": self.drawn[name]}
         if name not in self.namespace:
             return {"name": name, "error": "no such variable"}
         fig = _owning_figure(self.namespace[name])
@@ -2001,11 +2129,23 @@ class Session:
                 touched.add(by_id[id(fig)])
         return sorted(touched)
 
-    def artifacts(self):
+    def artifacts(self, referenced=None):
         """The folder contract (DESIGN.md auto-persistence): a JSON-safe
-        mirror of the namespace for values.json, and named figures rendered
-        to SVG text for figs/<name>.svg. Underscore names are private;
-        modules and non-serializables (DataFrames included) stay behind."""
+        mirror of the namespace for values.json, and figures as SVG text
+        for figs/<name>.svg — the named ones rendered now, and the unnamed
+        ones cells drew. Underscore names are private; modules and
+        non-serializables (DataFrames included) stay behind.
+
+        \`referenced\` is the unnamed figures the document's output lines
+        point to, when the caller knows: only those are written, so one a
+        cell no longer shows leaves the folder. It is forgotten the second
+        time it is found unreferenced, not the first: a cell that finished
+        while the caller was asking has drawn a figure its list lacks."""
+        if referenced is not None:
+            stale = {name for name in self.drawn if name not in referenced}
+            for name in stale & self.unreferenced:
+                del self.drawn[name]
+            self.unreferenced = stale & set(self.drawn)
         values = {}
         for name, value in self.namespace.items():
             if (
@@ -2027,6 +2167,9 @@ class Session:
                 figures[name] = _figure_svg(fig)
             except Exception:
                 pass
+        for name, svg in self.drawn.items():
+            if referenced is None or name in referenced:
+                figures[name] = svg
         return values, figures
 
     def _format_traceback(self, e):
@@ -2083,7 +2226,8 @@ from .limits import (
 )
 from . import env
 from .contract import write_contract
-from .session import Session, capture_open_figures
+from .artifacts import is_unnamed_figure_name
+from .session import Session, open_figures
 
 
 class OutputLimitExceeded(RuntimeError):
@@ -2165,6 +2309,15 @@ def _follow_on_sys_path(old, new):
         sys.path[sys.path.index(old)] = new
 
 
+def _referenced(msg):
+    """The unnamed figures a request says the document still points to
+    (\`figures\`: their names), or None when it does not say."""
+    names = msg.get("figures")
+    if not isinstance(names, list):
+        return None
+    return {name for name in names if is_unnamed_figure_name(name)}
+
+
 def handle_request(msg, session, state, emit):
     """Serve one request against a session, emitting protocol events.
 
@@ -2200,14 +2353,15 @@ def handle_request(msg, session, state, emit):
             # the last run (the page's "Install with uv", ENVIRONMENT.md).
             importlib.invalidate_caches()
         ok, payload = session.run(msg["code"], scratch=bool(msg.get("scratch")))
-        svgs = capture_open_figures(MAX_FIGURES_PER_RUN)
+        figures = open_figures(MAX_FIGURES_PER_RUN)
         named = [] if msg.get("scratch") else session.figure_receipts(
             session.last_assigned
         )
         kept_svgs = []
+        kept = []
         figure_bytes = 0
         omitted = 0
-        for svg in svgs:
+        for fig, svg in figures:
             size = _utf8_size(svg)
             if (
                 len(kept_svgs) >= MAX_FIGURES_PER_RUN
@@ -2217,7 +2371,11 @@ def handle_request(msg, session, state, emit):
                 omitted += 1
                 continue
             kept_svgs.append(svg)
+            kept.append((fig, svg))
             figure_bytes += size
+        # The figures no variable holds get a file too, named for their
+        # drawing (artifacts.py); a scratch cell's are shown and not kept.
+        drawn = [] if msg.get("scratch") else session.record_drawn(kept)
         if len(named) > MAX_FIGURES_PER_RUN:
             omitted += len(named) - MAX_FIGURES_PER_RUN
             named = named[:MAX_FIGURES_PER_RUN]
@@ -2234,6 +2392,7 @@ def handle_request(msg, session, state, emit):
                 "id": msg["id"],
                 "svgs": kept_svgs,
                 "named": named,
+                "drawn": drawn,
             })
         if ok:
             result, truncated = (
@@ -2273,7 +2432,7 @@ def handle_request(msg, session, state, emit):
                 "error": "namespace response exceeds the configured limit",
             })
     elif kind == "artifacts":
-        values, figures = session.artifacts()
+        values, figures = session.artifacts(_referenced(msg))
         event = {
             "type": "artifacts",
             "id": msg["id"],
@@ -2290,7 +2449,7 @@ def handle_request(msg, session, state, emit):
                 "error": "artifact response exceeds the configured limit",
             })
     elif kind == "persist":
-        values, figures = session.artifacts()
+        values, figures = session.artifacts(_referenced(msg))
         try:
             write_contract(os.getcwd(), values, figures)
         except (OSError, ValueError) as exc:
@@ -2446,7 +2605,7 @@ def knuth_convert(raw):
         return json.dumps({"error": str(error)})
     return json.dumps({"text": serialize_document(doc), "commented": commented})
 
-def knuth_to_notebook(text, base):
+def knuth_to_notebook(text, base, figures):
     from knuth.ipynb import document_to_notebook
-    return document_to_notebook(text, base)
-`,g=class{onStatus;listeners;pyodide=null;micropip=null;installed=new Set;lastPreamble=null;ready;closed=!1;booted=!1;root=null;nextId=1;runs=new Map;waiters=new Map;constructor(e,t={}){this.onStatus=e,this.listeners=t,this.onStatus?.(`connecting`),this.ready=this.boot().then(()=>{this.booted=!0,this.onStatus?.(`ready`,!1)},e=>{console.error(`Pyodide failed to start`,e),this.onStatus?.(`kernel_failed`)})}async boot(){let{loadPyodide:e}=await t(async()=>{let{loadPyodide:e}=await import(`${m}pyodide.mjs`);return{loadPyodide:e}},[],import.meta.url),n=await e({indexURL:m});n.FS.mkdirTree(`/lib/knuth`);let r=[[`__init__.py`,i],[`artifacts.py`,a],[`complete.py`,o],[`contract.py`,s],[`env.py`,c],[`ipynb.py`,l],[`limits.py`,u],[`percent.py`,d],[`session.py`,f],[`kernel.py`,p]];for(let[e,t]of r)n.FS.writeFile(`/lib/knuth/${e}`,t,{encoding:`utf8`});n.runPython(`import sys; sys.path.insert(0, "/lib")`),n.globals.set(`_knuth_emit`,e=>this.receive(e)),n.runPython(h);try{await n.loadPackage(`micropip`),this.micropip=n.pyimport(`micropip`)}catch(e){console.warn(`micropip is unavailable; PyPI packages cannot be installed`,e)}this.pyodide=n}async providePackages(e,t,n){let i=this.pyodide;try{await i.loadPackagesFromImports(e)}catch(e){console.warn(`Could not preload packages for this cell`,e)}if(!this.micropip)return;for(let n of r(e))await this.micropipInstall(n,t);let a=[];try{i.globals.set(`_knuth_code`,e),a=JSON.parse(String(i.runPython(`knuth_missing_imports(_knuth_code)`)))}catch(e){console.warn(`Could not inspect imports`,e)}for(let e of a)await this.micropipInstall(e,t)}async provideHeader(e,t,n){if(!this.micropip||e===this.lastPreamble)return;this.lastPreamble=e;let r=this.pyodide,i;try{r.globals.set(`_knuth_preamble`,e),i=JSON.parse(String(r.runPython(`knuth_header_requirements(_knuth_preamble)`)))}catch(e){console.warn(`Could not read the document header`,e);return}i.error&&n?.onStream?.(`stderr`,`${i.error}\n`);for(let e of i.dependencies??[])await this.micropipInstall(e,t)}async micropipInstall(e,t){if(this.installed.has(e))return;let n=this.pyodide,r=e.split(/[<>=!~\[; ]/)[0];this.listeners.onDependency?.({id:t,state:`installing`,module:r,distribution:e});let i;try{n.globals.set(`_knuth_requirement`,e),i=String(await n.runPythonAsync(`await knuth_install(_knuth_requirement)`))}catch(e){i=String(e?.message||e)}i?this.listeners.onDependency?.({id:t,state:`failed`,module:r,distribution:e,error:`${i} (packages with compiled code need Python installed on this computer)`}):(this.installed.add(e),this.listeners.onDependency?.({id:t,state:`installed`,module:r,distribution:e}))}get isReady(){return this.booted&&!this.closed}receive(t){let n;try{n=JSON.parse(t)}catch{return}let r=typeof n.id==`number`?n.id:null;n.type===`stream`&&r!==null?this.runs.get(r)?.handlers?.onStream?.(n.which,String(n.text??``)):n.type===`figures`&&r!==null?this.runs.get(r)?.handlers?.onFigures?.(n.svgs??[],n.named??[]):n.type===`done`&&r!==null?(this.runs.get(r)?.resolve({ok:!0,result:n.result??null,traceback:null,bound:e(n.bound)}),this.runs.delete(r)):n.type===`error`&&r!==null?(this.runs.get(r)?.resolve({ok:!1,result:null,traceback:String(n.traceback??`error`)}),this.runs.delete(r)):r!==null&&this.waiters.has(r)&&(this.waiters.get(r)(n),this.waiters.delete(r))}async send(e){if(await this.ready,this.closed||!this.pyodide)return;let t=this.pyodide;t.globals.set(`_knuth_request`,JSON.stringify(e)),await t.runPythonAsync(`knuth_handle(_knuth_request)`)}async ask(e,t,n){if(await this.ready,this.closed||!this.pyodide)return n;let r=this.nextId++;return new Promise(i=>{this.waiters.set(r,e=>i(e.type===`protocol_error`?n:t(e))),this.send({...e,id:r}).catch(()=>{this.waiters.delete(r),i(n)})})}async run(e,t,n){if(await this.ready,this.closed||!this.pyodide)return{ok:!1,result:null,traceback:`Python is not running`};let r=this.nextId++;return n?.preamble!==void 0&&await this.provideHeader(n.preamble,r,t),await this.providePackages(e,r,t),new Promise(i=>{this.runs.set(r,{handlers:t,resolve:i}),this.send({type:`run`,id:r,code:e,scratch:n?.scratch??!1}).catch(e=>{this.runs.delete(r),i({ok:!1,result:null,traceback:String(e)})})})}interrupt(){console.warn(`Interrupt is not available in the browser preview.`)}async restart(e,t){if(await this.ready,this.closed||!this.pyodide)return;this.lastPreamble=null;let n=this.nextId++;await new Promise(e=>{this.waiters.set(n,()=>e()),this.send({type:`restart`,id:n}).catch(()=>e())}),this.onStatus?.(`ready`,!1)}jediLoading=null;async complete(e,t){return await this.ready,this.closed||!this.pyodide?null:(this.jediLoading??=this.pyodide.loadPackage(`jedi`).catch(()=>void 0),this.ask({type:`complete`,code:e,offset:t},e=>({start:Number(e.start??t),items:e.items??[]}),null))}namespace(){return this.ask({type:`namespace`},e=>e.vars??[],[])}artifacts(){return this.ask({type:`artifacts`},e=>({values:e.values??{},figures:e.figures??{}}),null)}table(e,t=0,n=100){return this.ask({type:`table`,name:e,offset:t,limit:n},e=>e,null)}figure(e){return this.ask({type:`figure`,name:e},e=>e,null)}async convert(e){if(await this.ready,this.closed||!this.pyodide)return null;this.pyodide.globals.set(`_knuth_notebook`,e);try{let e=await this.pyodide.runPythonAsync(`knuth_convert(_knuth_notebook)`);return JSON.parse(String(e))}catch(e){return{error:String(e)}}}async toNotebook(e,t){if(await this.ready,this.closed||!this.pyodide)return null;this.pyodide.globals.set(`_knuth_document`,e),this.pyodide.globals.set(`_knuth_notebook`,t??void 0);try{return{text:String(await this.pyodide.runPythonAsync(`knuth_to_notebook(_knuth_document, _knuth_notebook)`))}}catch(e){return{error:String(e)}}}async openPath(e){return null}async savePath(e,t){return null}async statPath(e){return null}async renamePath(e,t){return null}async persist(){return null}close(){this.closed=!0}};export{g as PyodideKernel};
+    return document_to_notebook(text, base, json.loads(figures) if figures else None)
+`,g=class{onStatus;listeners;pyodide=null;micropip=null;installed=new Set;lastPreamble=null;ready;closed=!1;booted=!1;root=null;nextId=1;runs=new Map;waiters=new Map;constructor(e,t={}){this.onStatus=e,this.listeners=t,this.onStatus?.(`connecting`),this.ready=this.boot().then(()=>{this.booted=!0,this.onStatus?.(`ready`,!1)},e=>{console.error(`Pyodide failed to start`,e),this.onStatus?.(`kernel_failed`)})}async boot(){let{loadPyodide:e}=await t(async()=>{let{loadPyodide:e}=await import(`${m}pyodide.mjs`);return{loadPyodide:e}},[],import.meta.url),n=await e({indexURL:m});n.FS.mkdirTree(`/lib/knuth`);let r=[[`__init__.py`,i],[`artifacts.py`,a],[`complete.py`,o],[`contract.py`,s],[`env.py`,c],[`ipynb.py`,l],[`limits.py`,u],[`percent.py`,d],[`session.py`,f],[`kernel.py`,p]];for(let[e,t]of r)n.FS.writeFile(`/lib/knuth/${e}`,t,{encoding:`utf8`});n.runPython(`import sys; sys.path.insert(0, "/lib")`),n.globals.set(`_knuth_emit`,e=>this.receive(e)),n.runPython(h);try{await n.loadPackage(`micropip`),this.micropip=n.pyimport(`micropip`)}catch(e){console.warn(`micropip is unavailable; PyPI packages cannot be installed`,e)}this.pyodide=n}async providePackages(e,t,n){let i=this.pyodide;try{await i.loadPackagesFromImports(e)}catch(e){console.warn(`Could not preload packages for this cell`,e)}if(!this.micropip)return;for(let n of r(e))await this.micropipInstall(n,t);let a=[];try{i.globals.set(`_knuth_code`,e),a=JSON.parse(String(i.runPython(`knuth_missing_imports(_knuth_code)`)))}catch(e){console.warn(`Could not inspect imports`,e)}for(let e of a)await this.micropipInstall(e,t)}async provideHeader(e,t,n){if(!this.micropip||e===this.lastPreamble)return;this.lastPreamble=e;let r=this.pyodide,i;try{r.globals.set(`_knuth_preamble`,e),i=JSON.parse(String(r.runPython(`knuth_header_requirements(_knuth_preamble)`)))}catch(e){console.warn(`Could not read the document header`,e);return}i.error&&n?.onStream?.(`stderr`,`${i.error}\n`);for(let e of i.dependencies??[])await this.micropipInstall(e,t)}async micropipInstall(e,t){if(this.installed.has(e))return;let n=this.pyodide,r=e.split(/[<>=!~\[; ]/)[0];this.listeners.onDependency?.({id:t,state:`installing`,module:r,distribution:e});let i;try{n.globals.set(`_knuth_requirement`,e),i=String(await n.runPythonAsync(`await knuth_install(_knuth_requirement)`))}catch(e){i=String(e?.message||e)}i?this.listeners.onDependency?.({id:t,state:`failed`,module:r,distribution:e,error:`${i} (packages with compiled code need Python installed on this computer)`}):(this.installed.add(e),this.listeners.onDependency?.({id:t,state:`installed`,module:r,distribution:e}))}get isReady(){return this.booted&&!this.closed}receive(t){let n;try{n=JSON.parse(t)}catch{return}let r=typeof n.id==`number`?n.id:null;n.type===`stream`&&r!==null?this.runs.get(r)?.handlers?.onStream?.(n.which,String(n.text??``)):n.type===`figures`&&r!==null?this.runs.get(r)?.handlers?.onFigures?.(n.svgs??[],n.named??[],n.drawn??[]):n.type===`done`&&r!==null?(this.runs.get(r)?.resolve({ok:!0,result:n.result??null,traceback:null,bound:e(n.bound)}),this.runs.delete(r)):n.type===`error`&&r!==null?(this.runs.get(r)?.resolve({ok:!1,result:null,traceback:String(n.traceback??`error`)}),this.runs.delete(r)):r!==null&&this.waiters.has(r)&&(this.waiters.get(r)(n),this.waiters.delete(r))}async send(e){if(await this.ready,this.closed||!this.pyodide)return;let t=this.pyodide;t.globals.set(`_knuth_request`,JSON.stringify(e)),await t.runPythonAsync(`knuth_handle(_knuth_request)`)}async ask(e,t,n){if(await this.ready,this.closed||!this.pyodide)return n;let r=this.nextId++;return new Promise(i=>{this.waiters.set(r,e=>i(e.type===`protocol_error`?n:t(e))),this.send({...e,id:r}).catch(()=>{this.waiters.delete(r),i(n)})})}async run(e,t,n){if(await this.ready,this.closed||!this.pyodide)return{ok:!1,result:null,traceback:`Python is not running`};let r=this.nextId++;return n?.preamble!==void 0&&await this.provideHeader(n.preamble,r,t),await this.providePackages(e,r,t),new Promise(i=>{this.runs.set(r,{handlers:t,resolve:i}),this.send({type:`run`,id:r,code:e,scratch:n?.scratch??!1}).catch(e=>{this.runs.delete(r),i({ok:!1,result:null,traceback:String(e)})})})}interrupt(){console.warn(`Interrupt is not available in the browser preview.`)}async restart(e,t){if(await this.ready,this.closed||!this.pyodide)return;this.lastPreamble=null;let n=this.nextId++;await new Promise(e=>{this.waiters.set(n,()=>e()),this.send({type:`restart`,id:n}).catch(()=>e())}),this.onStatus?.(`ready`,!1)}jediLoading=null;async complete(e,t){return await this.ready,this.closed||!this.pyodide?null:(this.jediLoading??=this.pyodide.loadPackage(`jedi`).catch(()=>void 0),this.ask({type:`complete`,code:e,offset:t},e=>({start:Number(e.start??t),items:e.items??[]}),null))}namespace(){return this.ask({type:`namespace`},e=>e.vars??[],[])}artifacts(e){return this.ask({type:`artifacts`,...e?{figures:e}:{}},e=>({values:e.values??{},figures:e.figures??{}}),null)}table(e,t=0,n=100){return this.ask({type:`table`,name:e,offset:t,limit:n},e=>e,null)}figure(e){return this.ask({type:`figure`,name:e},e=>e,null)}async convert(e){if(await this.ready,this.closed||!this.pyodide)return null;this.pyodide.globals.set(`_knuth_notebook`,e);try{let e=await this.pyodide.runPythonAsync(`knuth_convert(_knuth_notebook)`);return JSON.parse(String(e))}catch(e){return{error:String(e)}}}async toNotebook(e,t,n){if(await this.ready,this.closed||!this.pyodide)return null;this.pyodide.globals.set(`_knuth_document`,e),this.pyodide.globals.set(`_knuth_notebook`,t??void 0),this.pyodide.globals.set(`_knuth_figures`,n?JSON.stringify(n):void 0);try{return{text:String(await this.pyodide.runPythonAsync(`knuth_to_notebook(_knuth_document, _knuth_notebook, _knuth_figures)`))}}catch(e){return{error:String(e)}}}async openPath(e){return null}async savePath(e,t){return null}async statPath(e){return null}async renamePath(e,t){return null}async persist(){return null}close(){this.closed=!0}};export{g as PyodideKernel};

@@ -160,9 +160,22 @@ and makes pyrmd the computation half.
   - Scalars / small serializables (int, float, str, bool, small
     lists/dicts) → mirrored to `values.json`.
   - A figure object assigned to a name → `figs/<name>.svg`, rewritten on
-    each run (byte-identical while the drawing is unchanged). Unnamed
-    figures display but do not persist ("if it's given a name, it's saved
-    as that name").
+    each run (byte-identical while the drawing is unchanged).
+  - A figure no name holds (a bare `plt.plot(...)`) →
+    `figs/fig-<hash>.svg`, the hash being the first eight hex digits of
+    its SVG's SHA-256 (Taylor, 2026-11-27: "that seems wrong", of unnamed
+    figures having no file; they used to display and not persist, "if
+    it's given a name, it's saved as that name"). Named for the drawing,
+    not the cell or its code: the same drawing is the same bytes, so the
+    same name and an untouched file; two cells with the same code get two
+    files; moving a cell renames nothing; and no variable is spelled with
+    a hyphen, so it never meets a named figure. The cell's output lines
+    name it after its named figures, which is also what keeps it: the
+    file stays while a cell's output line points to it and leaves at the
+    next write of the folder once none does. A scratch cell's are shown
+    and not saved. A reopened document shows them again, and a notebook's
+    save embeds them (APP.md). A different matplotlib can draw the same
+    plot in different bytes, which renames it once.
   - DataFrames: session-only (viewer material; too big for the contract).
   - `values.json` is REGENERATED on each clean run, never appended — it
     mirrors the program namespace exactly; deleted variables disappear.

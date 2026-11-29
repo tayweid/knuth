@@ -46,7 +46,8 @@ from .limits import (
 )
 from . import env
 from .contract import write_contract
-from .session import Session, capture_open_figures
+from .artifacts import is_unnamed_figure_name
+from .session import Session, open_figures
 
 
 class OutputLimitExceeded(RuntimeError):
@@ -128,6 +129,15 @@ def _follow_on_sys_path(old, new):
         sys.path[sys.path.index(old)] = new
 
 
+def _referenced(msg):
+    """The unnamed figures a request says the document still points to
+    (`figures`: their names), or None when it does not say."""
+    names = msg.get("figures")
+    if not isinstance(names, list):
+        return None
+    return {name for name in names if is_unnamed_figure_name(name)}
+
+
 def handle_request(msg, session, state, emit):
     """Serve one request against a session, emitting protocol events.
 
@@ -163,14 +173,15 @@ def handle_request(msg, session, state, emit):
             # the last run (the page's "Install with uv", ENVIRONMENT.md).
             importlib.invalidate_caches()
         ok, payload = session.run(msg["code"], scratch=bool(msg.get("scratch")))
-        svgs = capture_open_figures(MAX_FIGURES_PER_RUN)
+        figures = open_figures(MAX_FIGURES_PER_RUN)
         named = [] if msg.get("scratch") else session.figure_receipts(
             session.last_assigned
         )
         kept_svgs = []
+        kept = []
         figure_bytes = 0
         omitted = 0
-        for svg in svgs:
+        for fig, svg in figures:
             size = _utf8_size(svg)
             if (
                 len(kept_svgs) >= MAX_FIGURES_PER_RUN
@@ -180,7 +191,11 @@ def handle_request(msg, session, state, emit):
                 omitted += 1
                 continue
             kept_svgs.append(svg)
+            kept.append((fig, svg))
             figure_bytes += size
+        # The figures no variable holds get a file too, named for their
+        # drawing (artifacts.py); a scratch cell's are shown and not kept.
+        drawn = [] if msg.get("scratch") else session.record_drawn(kept)
         if len(named) > MAX_FIGURES_PER_RUN:
             omitted += len(named) - MAX_FIGURES_PER_RUN
             named = named[:MAX_FIGURES_PER_RUN]
@@ -197,6 +212,7 @@ def handle_request(msg, session, state, emit):
                 "id": msg["id"],
                 "svgs": kept_svgs,
                 "named": named,
+                "drawn": drawn,
             })
         if ok:
             result, truncated = (
@@ -236,7 +252,7 @@ def handle_request(msg, session, state, emit):
                 "error": "namespace response exceeds the configured limit",
             })
     elif kind == "artifacts":
-        values, figures = session.artifacts()
+        values, figures = session.artifacts(_referenced(msg))
         event = {
             "type": "artifacts",
             "id": msg["id"],
@@ -253,7 +269,7 @@ def handle_request(msg, session, state, emit):
                 "error": "artifact response exceeds the configured limit",
             })
     elif kind == "persist":
-        values, figures = session.artifacts()
+        values, figures = session.artifacts(_referenced(msg))
         try:
             write_contract(os.getcwd(), values, figures)
         except (OSError, ValueError) as exc:

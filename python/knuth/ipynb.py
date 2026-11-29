@@ -18,7 +18,11 @@ Reading (a notebook cell -> a percent cell):
 - a first code cell holding a PEP 723 block (`# /// script`, where uv and
   juv keep a notebook's packages) -> the document's preamble.
 - text outputs (streams, a result's text/plain, an error's name) -> the
-  cell's "#->" output lines.
+  cell's "#->" output lines. An image or other display another editor
+  left, which the page does not show, is a line saying so (KEPT_IMAGE):
+  the cell's output lines then say everything its outputs hold, so
+  running or clearing the cell here, which replaces the lines, replaces
+  the image too.
 
 Writing merges into the notebook already on disk rather than replacing it:
 cells are matched to the ones they came from, and a matched cell keeps its
@@ -26,7 +30,9 @@ id, its metadata, and, while its output lines still say what its outputs
 do, its outputs (images included) and execution count. A cell whose source
 is unchanged keeps its source bytes too, so saving a notebook nobody
 touched changes nothing in it. A cell Knuth ran since gets its output
-lines as one stdout stream. A scratch cell is a raw cell (Jupyter does not
+lines as one stdout stream, and after it the figures those lines name
+(`figs/<name>.svg`, the files every Knuth document's figures are) as SVG
+images, when the writer can read them (`figures`). A scratch cell is a raw cell (Jupyter does not
 run it either) that remembers its marker in `metadata.knuth.marker`, as
 does any cell whose marker says more than its kind.
 """
@@ -39,6 +45,7 @@ import re
 import uuid
 
 from . import env
+from .artifacts import figure_refs
 from .percent import (
     MARKER,
     OUTPUT_PREFIX,
@@ -60,6 +67,11 @@ HIDDEN = {"jupyter": {"source_hidden": True}}
 # Output lines are a receipt, not a log: the same bound `knuth run` keeps.
 MAX_OUTPUT_LINES = 40
 _ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+# The output line for a display the notebook holds and the page does not show.
+KEPT_IMAGE = "(image kept in the notebook; run the cell to draw it here)"
+KEPT_OUTPUT = "(output kept in the notebook; run the cell to see it here)"
+# How a figure Knuth embedded is told from one another editor drew.
+OURS = {"knuth": {"figure": True}}
 
 
 def is_notebook(path):
@@ -138,8 +150,10 @@ def _text(value):
     return value if isinstance(value, str) else ""
 
 
-def _receipt(outputs):
-    """A code cell's outputs as the text of its output lines, or None."""
+def _receipt(outputs, kept=True):
+    """A code cell's outputs as the text of its output lines, or None.
+    `kept` off leaves out the lines for displays the notebook keeps: for
+    text that is leaving the notebook (knuth import, a rename to .py)."""
     parts = []
     for output in outputs if isinstance(outputs, list) else []:
         if not isinstance(output, dict):
@@ -152,12 +166,40 @@ def _receipt(outputs):
             parts.append(_text(data.get("text/plain")) if isinstance(data, dict) else "")
         elif kind == "error":
             parts.append(f"{_text(output.get('ename'))}: {_text(output.get('evalue'))}")
+        elif kind == "display_data" and kept and output.get("metadata") != OURS:
+            data = output.get("data") if isinstance(output.get("data"), dict) else {}
+            parts.append(KEPT_IMAGE if any(str(mime).startswith("image/") for mime in data) else KEPT_OUTPUT)
     text = ""
     for part in parts:
         if text and part and not text.endswith("\n"):
             text += "\n"
         text += part
     return _trim(_ANSI.sub("", text))
+
+
+def _figure_output(svg):
+    return {
+        "data": {"image/svg+xml": svg.splitlines(keepends=True), "text/plain": ["<Figure>"]},
+        "metadata": {"knuth": {"figure": True}},
+        "output_type": "display_data",
+    }
+
+
+def _drawn(outputs):
+    """The SVG figures a cell's outputs are, in order: what Knuth wrote for
+    a run. None when it shows anything else (a PNG, a table as HTML), which
+    only another editor's run left there."""
+    svgs = []
+    for output in outputs if isinstance(outputs, list) else []:
+        if not isinstance(output, dict) or output.get("output_type") not in {"display_data", "execute_result"}:
+            continue
+        data = output.get("data") if isinstance(output.get("data"), dict) else {}
+        shown = set(data) - {"text/plain"}
+        if output["output_type"] == "display_data" and shown == {"image/svg+xml"} and output.get("metadata") == OURS:
+            svgs.append(_text(data["image/svg+xml"]))
+        elif shown or output["output_type"] == "display_data":
+            return None
+    return svgs
 
 
 def _trim(text):
@@ -186,7 +228,7 @@ def _knuth_marker(raw, kinds):
     return marker if kind in kinds else None
 
 
-def _read_cell(raw):
+def _read_cell(raw, kept=True):
     """One notebook cell as (percent Cell without separators, receipt text,
     lines commented out). Raises ValueError for an unknown cell."""
     if not isinstance(raw, dict):
@@ -196,7 +238,7 @@ def _read_cell(raw):
     if kind == "code":
         source, commented = _code_lines(lines)
         marker = _knuth_marker(raw, {"program"}) or MARKERS["code"]
-        return Cell("program", marker, source), _receipt(raw.get("outputs")), commented
+        return Cell("program", marker, source), _receipt(raw.get("outputs"), kept), commented
     if kind == "markdown":
         marker = _knuth_marker(raw, {"text"}) or MARKERS["markdown"]
         return Cell("text", marker, _prose_lines(lines)), None, 0
@@ -242,8 +284,8 @@ def _load(text):
     return data
 
 
-def notebook_to_document(text):
-    """Parse .ipynb JSON into a percent Document.
+def notebook_to_document(text, kept=True):
+    """Parse .ipynb JSON into a percent Document (`kept`: _receipt).
 
     Returns (document, commented) where commented counts the lines that
     had to be commented out. Raises ValueError for anything that is not
@@ -258,7 +300,7 @@ def notebook_to_document(text):
         cells = cells[1:]
     receipts = []
     for raw in cells:
-        cell, receipt, count = _read_cell(raw)
+        cell, receipt, count = _read_cell(raw, kept)
         commented += count
         doc.cells.append(cell)
         receipts.append(receipt)
@@ -277,9 +319,9 @@ def notebook_to_document(text):
     return doc, commented
 
 
-def notebook_text(text):
+def notebook_text(text, kept=True):
     """A notebook as the document text the page edits."""
-    return serialize_document(notebook_to_document(text)[0])
+    return serialize_document(notebook_to_document(text, kept)[0])
 
 
 # --- a notebook, written ----------------------------------------------------
@@ -370,10 +412,23 @@ def _pairs(old_keys, new_keys):
     return pairs
 
 
-def document_to_notebook(text, base=None):
+def document_to_notebook(text, base=None, figures=None):
     """Document text as .ipynb JSON, merged into `base` (the notebook's
-    current JSON) when that is a notebook; a new notebook otherwise."""
+    current JSON) when that is a notebook; a new notebook otherwise.
+
+    `figures` is the figure files beside the document that its output
+    lines name and the writer could read: {"figs/<name>.svg": SVG text}.
+    A cell whose figures are all there has outputs ending in exactly
+    those; a cell that names none, or one that is missing (the folder not
+    written yet, a figure from an earlier session), keeps whatever images
+    its outputs had."""
     doc = parse_document(text)
+    drawn = {}
+    if isinstance(figures, dict):
+        for cell in doc.cells:
+            refs = figure_refs((_output_text(cell) or "").split("\n"))
+            if refs and all(isinstance(figures.get(ref), str) for ref in refs):
+                drawn[id(cell)] = [figures[ref] for ref in refs]
     try:
         data = _load(base) if isinstance(base, str) else None
     except ValueError:
@@ -440,13 +495,18 @@ def document_to_notebook(text, base=None):
             before_receipt = old_receipts[before]
         if kind == "code" and cell.kind != "preamble":
             receipt = _output_text(cell)
-            if receipt != before_receipt:
+            svgs = drawn.get(id(cell))
+            same = receipt == before_receipt and (
+                svgs is None or (raw is not None and _drawn(raw.get("outputs")) == svgs)
+            )
+            if not same:
                 out["execution_count"] = None
                 out["outputs"] = [] if receipt is None else [{
                     "name": "stdout",
                     "output_type": "stream",
                     "text": [line + "\n" for line in receipt.split("\n")],
                 }]
+                out["outputs"] += [_figure_output(svg) for svg in svgs or []]
         written.append(out)
     data["cells"] = written
 
@@ -480,7 +540,7 @@ def import_files(files, echo=print):
             failed = True
             continue
         try:
-            doc, commented = notebook_to_document(path.read_text(encoding="utf-8"))
+            doc, commented = notebook_to_document(path.read_text(encoding="utf-8"), kept=False)
         except ValueError as error:
             echo(f"knuth import: {path.name}: {error}")
             failed = True

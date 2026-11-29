@@ -157,9 +157,9 @@ def knuth_convert(raw):
         return json.dumps({"error": str(error)})
     return json.dumps({"text": serialize_document(doc), "commented": commented})
 
-def knuth_to_notebook(text, base):
+def knuth_to_notebook(text, base, figures):
     from knuth.ipynb import document_to_notebook
-    return document_to_notebook(text, base)
+    return document_to_notebook(text, base, json.loads(figures) if figures else None)
 `;
 
 export class PyodideKernel implements Kernel {
@@ -328,6 +328,7 @@ export class PyodideKernel implements Kernel {
       this.runs.get(id)?.handlers?.onFigures?.(
         (event.svgs as string[]) ?? [],
         (event.named as string[]) ?? [],
+        (event.drawn as string[]) ?? [],
       );
       return;
     }
@@ -447,9 +448,9 @@ export class PyodideKernel implements Kernel {
     );
   }
 
-  artifacts(): Promise<Artifacts | null> {
+  artifacts(shown?: string[]): Promise<Artifacts | null> {
     return this.ask(
-      { type: 'artifacts' },
+      { type: 'artifacts', ...(shown ? { figures: shown } : {}) },
       (event) => ({
         values: (event.values as Record<string, unknown>) ?? {},
         figures: (event.figures as Record<string, string>) ?? {},
@@ -486,13 +487,14 @@ export class PyodideKernel implements Kernel {
     }
   }
 
-  async toNotebook(text: string, base: string | null): Promise<ConvertResult | null> {
+  async toNotebook(text: string, base: string | null, figures?: Record<string, string>): Promise<ConvertResult | null> {
     await this.ready;
     if (this.closed || !this.pyodide) return null;
     this.pyodide.globals.set('_knuth_document', text);
     this.pyodide.globals.set('_knuth_notebook', base ?? undefined);
+    this.pyodide.globals.set('_knuth_figures', figures ? JSON.stringify(figures) : undefined);
     try {
-      return { text: String(await this.pyodide.runPythonAsync('knuth_to_notebook(_knuth_document, _knuth_notebook)')) };
+      return { text: String(await this.pyodide.runPythonAsync('knuth_to_notebook(_knuth_document, _knuth_notebook, _knuth_figures)')) };
     } catch (error) {
       return { error: String(error) };
     }

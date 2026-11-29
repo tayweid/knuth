@@ -1,6 +1,8 @@
 """Safe names and ownership metadata for generated project artifacts."""
 
+import hashlib
 import json
+import re
 import unicodedata
 
 
@@ -30,8 +32,40 @@ def is_safe_figure_name(name):
     )
 
 
+# A figure no variable holds is named for its drawing (DESIGN.md): "fig-"
+# and the first eight hex digits of its SVG's SHA-256. The same drawing is
+# the same bytes (session.py, _figure_svg), so the same name; and no
+# variable can be spelled with a hyphen, so it never meets a named one.
+_UNNAMED = re.compile(r"fig-[0-9a-f]{8}")
+FIGURE_REF = re.compile(r"figs/([^/\\]+)\.svg")
+
+
+def unnamed_figure_name(svg):
+    return "fig-" + hashlib.sha256(svg.encode("utf-8")).hexdigest()[:8]
+
+
+def is_unnamed_figure_name(name):
+    return isinstance(name, str) and _UNNAMED.fullmatch(name) is not None
+
+
+def is_figure_name(name):
+    """Whether figs/<name>.svg is a file Knuth writes: a figure a variable
+    names, or an unnamed one's."""
+    return is_unnamed_figure_name(name) or is_safe_figure_name(name)
+
+
+def figure_refs(lines):
+    """The figs/<name>.svg paths among a cell's output text lines, in order."""
+    refs = []
+    for line in lines:
+        match = FIGURE_REF.fullmatch(line.strip())
+        if match and is_figure_name(match.group(1)):
+            refs.append(line.strip())
+    return refs
+
+
 def figure_path(name):
-    if not is_safe_figure_name(name):
+    if not is_figure_name(name):
         raise ValueError(f"unsafe figure artifact name: {name!r}")
     return f"figs/{name}.svg"
 
@@ -61,7 +95,7 @@ def owned_figure_names(raw):
         if not isinstance(path, str) or not path.startswith("figs/") or not path.endswith(".svg"):
             return set()
         name = path[len("figs/") : -len(".svg")]
-        if not is_safe_figure_name(name) or figure_path(name) != path:
+        if not is_figure_name(name) or figure_path(name) != path:
             return set()
         names.add(name)
     return names

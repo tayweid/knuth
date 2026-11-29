@@ -5,7 +5,7 @@ import json
 
 import pytest
 
-from knuth.ipynb import document_to_notebook, import_files, notebook_text, notebook_to_document
+from knuth.ipynb import KEPT_IMAGE, document_to_notebook, import_files, notebook_text, notebook_to_document
 from knuth.percent import parse_document, serialize_document
 
 
@@ -177,7 +177,7 @@ def test_an_edit_keeps_everything_the_page_never_held():
     base = sample()
     text = notebook_text(base)
     assert "#% %matplotlib inline\nimport math\n" in text
-    assert "print(x)\n#-> 3\n" in text
+    assert f"print(x)\n#-> 3\n#-> {KEPT_IMAGE}\n" in text
     edited = text.replace("import math", "import math, sys").replace("# Prose.", "# Prose, edited.")
     edited += "\n# %%\ny = 2\n"
     cells = json.loads(document_to_notebook(edited, base))["cells"]
@@ -200,12 +200,12 @@ def test_an_edit_keeps_everything_the_page_never_held():
 
 def test_a_cell_knuth_ran_carries_its_output_lines():
     base = sample()
-    text = notebook_text(base).replace("#-> 3", "#-> 4\n#-> figs/x.svg")
+    text = notebook_text(base).replace(f"#-> 3\n#-> {KEPT_IMAGE}", "#-> 4\n#-> figs/x.svg")
     cell = json.loads(document_to_notebook(text, base))["cells"][2]
     assert cell["outputs"] == [{"name": "stdout", "output_type": "stream", "text": ["4\n", "figs/x.svg\n"]}]
     assert cell["execution_count"] is None
     # Output lines cleared: the notebook's outputs go with them.
-    cleared = notebook_text(base).replace("#-> 3\n", "")
+    cleared = notebook_text(base).replace(f"#-> 3\n#-> {KEPT_IMAGE}\n", "")
     assert json.loads(document_to_notebook(cleared, base))["cells"][2]["outputs"] == []
 
 
@@ -250,3 +250,63 @@ def test_lines_that_only_look_like_magics_stay_python():
 def test_a_broken_base_is_replaced_not_merged():
     made = json.loads(document_to_notebook("# %%\nx = 1\n", "{not json"))
     assert made["cells"][0]["source"] == ["x = 1"]
+
+
+# --- figures ----------------------------------------------------------------
+
+SVG = '<svg xmlns="http://www.w3.org/2000/svg">\n<path d="M0 0"/>\n</svg>\n'
+REF = "figs/fig-0a1b2c3d.svg"
+
+
+def test_a_cells_figure_files_are_its_outputs_and_stay_put():
+    base = sample()
+    # The third cell ran here: it printed 3 and its output names a figure.
+    text = notebook_text(base).replace(f"#-> 3\n#-> {KEPT_IMAGE}", f"#-> 3\n#-> {REF}")
+    made = document_to_notebook(text, base, {REF: SVG})
+    assert notebook_text(made) == text  # its own figure is no "kept" line
+    cells = json.loads(made)["cells"]
+    assert cells[1] == json.loads(base)["cells"][1]  # names none: its PNG stays
+    assert [o["output_type"] for o in cells[2]["outputs"]] == ["stream", "display_data"]
+    assert "".join(cells[2]["outputs"][1]["data"]["image/svg+xml"]) == SVG
+    # Saved again, nothing moves; nor when the file cannot be read (another
+    # session, the folder not written yet): the notebook has the figure.
+    assert document_to_notebook(text, made, {REF: SVG}) == made
+    assert document_to_notebook(text, made, {}) == made
+    assert document_to_notebook(text, made) == made
+    # The drawing changed under the same output lines: the image follows.
+    other = SVG.replace("M0 0", "M1 1")
+    again = json.loads(document_to_notebook(text, made, {REF: other}))["cells"]
+    assert "".join(again[2]["outputs"][1]["data"]["image/svg+xml"]) == other
+
+
+def test_a_notebooks_save_reads_the_figures_beside_it(tmp_path):
+    from knuth import files
+
+    notebook_path = tmp_path / "nb.ipynb"
+    notebook_path.write_text(sample())
+    (tmp_path / "figs").mkdir()
+    (tmp_path / "figs" / "fig-0a1b2c3d.svg").write_text(SVG)
+    (tmp_path / "figs" / "growth.svg").write_text(SVG.replace("M0 0", "M2 2"))
+    text = notebook_text(sample()).replace(f"#-> 3\n#-> {KEPT_IMAGE}", f"#-> 3\n#-> figs/growth.svg\n#-> {REF}\n#-> figs/../../etc.svg")
+    assert "error" not in files.save_document(str(notebook_path), text)
+    outputs = json.loads(notebook_path.read_text())["cells"][2]["outputs"]
+    # Named first, then the unnamed one; a path that is not a figure's is
+    # only a line of text.
+    assert [o["output_type"] for o in outputs] == ["stream", "display_data", "display_data"]
+    assert "M2 2" in "".join(outputs[1]["data"]["image/svg+xml"])
+    assert "".join(outputs[2]["data"]["image/svg+xml"]) == SVG
+
+
+def test_another_editors_image_is_a_line_and_goes_when_the_cell_is_run_or_cleared():
+    base = jupyter([{"cell_type": "code", "execution_count": 1, "id": "p1", "metadata": {},
+                     "outputs": [PNG], "source": ["plot()"]}])
+    text = notebook_text(base)
+    assert text == f"# %%\nplot()\n#-> {KEPT_IMAGE}\n"
+    assert document_to_notebook(text, base) == base  # left alone, it stays
+    # Run here and nothing printed or drawn, or its outputs cleared: the
+    # line is gone, and the image with it.
+    assert json.loads(document_to_notebook("# %%\nplot()\n", base))["cells"][0]["outputs"] == []
+    # Run here and drawn: Knuth's figure takes its place.
+    ran = json.loads(document_to_notebook(f"# %%\nplot()\n#-> {REF}\n", base, {REF: SVG}))["cells"][0]
+    assert [o["output_type"] for o in ran["outputs"]] == ["stream", "display_data"]
+    assert "image/png" not in ran["outputs"][1]["data"]

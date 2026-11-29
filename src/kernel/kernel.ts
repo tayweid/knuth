@@ -78,7 +78,9 @@ export interface RunHandlers {
   onStream?(which: StreamWhich, text: string): void;
   /** Open pyplot figures at run end rendered to SVG, plus the canonical
    *  names of figures this run touched (for figs/<name>.svg receipts). */
-  onFigures?(svgs: string[], named: string[]): void;
+  /** `drawn`: the names of the figures among them that no variable holds
+   *  (fig-<hash of the drawing>), which get figs/<name>.svg files too. */
+  onFigures?(svgs: string[], named: string[], drawn: string[]): void;
 }
 
 export interface RunOutcome {
@@ -102,7 +104,9 @@ export interface Kernel {
    *  (ENVIRONMENT.md), which is why a changed path restarts. */
   restart(root?: string | null, document?: string | null): Promise<void>;
   namespace(): Promise<NamespaceVar[]>;
-  artifacts(): Promise<Artifacts | null>;
+  /** `shown`: the unnamed figures the document's output lines still name
+   *  (artifacts.ts, unnamedFigures); the rest are left out, and forgotten. */
+  artifacts(shown?: string[]): Promise<Artifacts | null>;
   table(name: string, offset?: number, limit?: number): Promise<TableWindow | null>;
   figure(name: string): Promise<FigureResult | null>;
   /** .ipynb JSON in, percent-format document text out (null: no engine). */
@@ -111,15 +115,18 @@ export interface Kernel {
    *  notebook's JSON as its file holds it now) so what the page never
    *  held survives. For a notebook held by a browser file handle or read
    *  through the shell; by path, the engine's save does this itself. */
-  toNotebook(text: string, base: string | null): Promise<ConvertResult | null>;
+  /** `figures`: the figure files the text's output lines name, read by
+   *  the caller ({"figs/<name>.svg": SVG}), to become the cells' images. */
+  toNotebook(text: string, base: string | null, figures?: Record<string, string>): Promise<ConvertResult | null>;
   /** Documents by absolute path, read and written by the engine (APP.md).
    *  null: no engine connection. `sheet` names an Excel workbook's sheet. */
   openPath(path: string, sheet?: string): Promise<DocumentResult | null>;
   savePath(path: string, text: string): Promise<SavedResult | null>;
   statPath(path: string): Promise<StatResult | null>;
   renamePath(path: string, name: string): Promise<RenamedResult | null>;
-  /** The kernel writes values.json and figs/ into its own folder. */
-  persist(): Promise<PersistedResult | null>;
+  /** The kernel writes values.json and figs/ into its own folder
+   *  (`shown`: as artifacts). */
+  persist(shown?: string[]): Promise<PersistedResult | null>;
   /** The document was saved or renamed: follow it — relative paths
    *  resolve in its folder — without restarting the session. */
   moveTo?(root: string | null, document: string | null): void;
@@ -367,7 +374,7 @@ export class SidecarKernel implements Kernel {
         break;
       }
       case 'figures': {
-        this.runs.get(msg.id)?.handlers?.onFigures?.(msg.svgs ?? [], msg.named ?? []);
+        this.runs.get(msg.id)?.handlers?.onFigures?.(msg.svgs ?? [], msg.named ?? [], msg.drawn ?? []);
         break;
       }
       case 'done': {
@@ -621,12 +628,12 @@ export class SidecarKernel implements Kernel {
     });
   }
 
-  async artifacts(): Promise<Artifacts | null> {
+  async artifacts(shown?: string[]): Promise<Artifacts | null> {
     if (!this.connectedReady) return null;
     const id = this.nextId++;
     return new Promise((resolve) => {
       this.artifactsWaiters.set(id, resolve);
-      this.send({ type: 'artifacts', id });
+      this.send({ type: 'artifacts', id, ...(shown ? { figures: shown } : {}) });
     });
   }
 
@@ -652,7 +659,10 @@ export class SidecarKernel implements Kernel {
     return this.askConvert({ text });
   }
 
-  async toNotebook(text: string, base: string | null): Promise<ConvertResult | null> {
+  async toNotebook(text: string, base: string | null, _figures?: Record<string, string>): Promise<ConvertResult | null> {
+    // Figures are far larger than a frame may be, so none are sent: by
+    // path the engine reads figs/ itself (files.py), and a notebook held
+    // by a browser handle keeps the images it has.
     return this.askConvert({ text, to: 'notebook', ...(base === null ? {} : { base }) });
   }
 
@@ -746,12 +756,12 @@ export class SidecarKernel implements Kernel {
     });
   }
 
-  async persist(): Promise<PersistedResult | null> {
+  async persist(shown?: string[]): Promise<PersistedResult | null> {
     if (!this.connectedReady) return null;
     const id = this.nextId++;
     return new Promise((resolve) => {
       this.persistedWaiters.set(id, resolve);
-      this.send({ type: 'persist', id });
+      this.send({ type: 'persist', id, ...(shown ? { figures: shown } : {}) });
     });
   }
 
