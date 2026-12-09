@@ -1282,6 +1282,8 @@ function repaintName() {
     ? 'Not saved yet — ⌘S picks its folder'
     : fileManager.workbook
       ? 'Read-only — ⌘S saves the sheet as CSV'
+      : fileManager.writeBlocked
+      ? 'Not being saved — the browser needs your OK, ⌘S asks'
       : unsaved
       ? fileManager.autosave ? 'Unsaved changes' : 'Unsaved changes — autosave is off, ⌘S saves'
       : 'Saved';
@@ -1303,9 +1305,15 @@ function repaintName() {
   // saveSheet), which no button offers.
   const save = $('doc-save') as HTMLButtonElement;
   const saveLabel = homeless ? 'Save…' : 'Save';
-  save.hidden = !!fileManager.workbook || (fileManager.autosave && !homeless);
+  // … or, in a browser tab, the browser has yet to let Knuth write it.
+  const blocked = fileManager.writeBlocked;
+  save.hidden = !!fileManager.workbook || (fileManager.autosave && !homeless && !blocked);
   if (save.textContent !== saveLabel) save.textContent = saveLabel;
-  save.title = homeless ? 'Save… — pick where it lives (⌘S)' : 'Save (⌘S) — autosave is off for this document';
+  save.title = homeless
+    ? 'Save… — pick where it lives (⌘S)'
+    : blocked
+      ? 'Save (⌘S) — allow Knuth to write this file, then it saves as you type'
+      : 'Save (⌘S) — autosave is off for this document';
   reportUnsaved();
 }
 
@@ -1338,6 +1346,34 @@ function showDocument(doc: KnuthDocument) {
   docView.setDoc(doc);
 }
 
+/** A browser tab's file (file-manager.ts, writeBlocked): the browser asks
+ *  before a page may write a file on the person's computer, and only at a
+ *  click, so the toast is that click. It stays until answered or replaced;
+ *  the pill's Save and ⌘S ask the same (repaintName). Allowed, what is
+ *  unsaved is written and autosave goes on as in the app. */
+function offerWrite() {
+  const name = fileManager.name;
+  toast(
+    `Allow Knuth to save your changes to ${name}`,
+    {
+      label: 'Allow',
+      run: () =>
+        void fileManager.grantWrite().then((ok) => {
+          if (!ok) return;
+          if (fileManager.dir || fileManager.root) {
+            toast(fileManager.autosave ? `Saving to ${name} as you type` : `Knuth can save to ${name}`);
+            return;
+          }
+          toast(`Saving to ${name} — attach its folder for values.json and figs/`, {
+            label: 'Attach folder',
+            run: attachProjectFolder,
+          });
+        }),
+    },
+    { stay: true },
+  );
+}
+
 fileManager = new FileManager({
   getDoc: () => docView.doc,
   setDoc: (doc) => {
@@ -1364,12 +1400,7 @@ fileManager = new FileManager({
   notebookText,
   notebookJson,
   showDoc: showDocument,
-  onSaveBlocked: () => {
-    toast(`Allow saving to ${fileManager.name}?`, {
-      label: 'Allow',
-      run: () => void fileManager.grantWrite(),
-    });
-  },
+  onSaveBlocked: offerWrite,
   onDiskChange: (doc) => {
     // Same document, fresh from disk (knuth run receipts, an outside
     // editor, a rewind): replace in place and keep the session — restarting
@@ -1402,7 +1433,9 @@ fileManager = new FileManager({
       docView.hydrateAll();
       return;
     }
-    if (!fileManager.dir) {
+    // A file the browser will not let the page write yet gets that offer
+    // first (offerWrite), and this one once it is allowed.
+    if (!fileManager.dir && !fileManager.writeBlocked) {
       toast(`Opened ${fileManager.name} — attach its folder for values.json and figs/`, {
         label: 'Attach folder',
         run: attachProjectFolder,
@@ -1432,12 +1465,8 @@ void (async () => {
   // figure receipts now that figs/ is reachable.
   if (restored && (fileManager.dir || fileManager.root)) docView.hydrateAll();
   restoring = false;
-  if (fileManager.pendingHandle) {
-    toast(`Reconnect ${fileManager.pendingHandle.name} to keep autosaving`, {
-      label: 'Reconnect',
-      run: () => void fileManager.reconnect(),
-    });
-  }
+  // A reloaded tab: the browser dropped its OK to write the file.
+  if (fileManager.writeBlocked) offerWrite();
 })();
 
 // Knuth.app's View › Zoom In / Zoom Out / Actual Size (shell 0.2.11,

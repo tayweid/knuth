@@ -243,9 +243,13 @@ export class FileManager {
    *  (setAutosave); a document with no file keeps the window's choice
    *  and carries it to the file ⌘S gives it. */
   autosave = true;
-  /** Last session's file awaiting a permission re-grant (needs a user
-   *  gesture) — the document on screen IS this file's latest state. */
-  pendingHandle: FileSystemFileHandle | null = null;
+  /** Handle mode: the browser has not (or no longer) let the page write
+   *  the document's file. A picked or launched file arrives readable only,
+   *  and a grant lapses when the tab reloads or the browser restarts; the
+   *  browser asks only during a click or a key press, so nothing is
+   *  written until the person allows it (onSaveBlocked's toast, the pill's
+   *  Save, ⌘S: grantWrite). The document stays dirty meanwhile. */
+  writeBlocked = false;
   readonly supportsFS = typeof window.showOpenFilePicker === 'function';
   private saveTimer = 0;
   /** The autosave under way, so a second call joins it and `settled`
@@ -643,11 +647,13 @@ export class FileManager {
       return true;
     }
     try {
+      // The document on screen is this file's latest state, so the handle
+      // is its file again at once; writing waits for the person's OK when
+      // the browser dropped the grant with the reload.
       const last = await idbGet<FileSystemFileHandle>('last');
       if (last && last.name === this.name) {
-        const q = await last.queryPermission?.({ mode: 'readwrite' });
-        if (q === 'granted') this.handle = last;
-        else this.pendingHandle = last;
+        this.handle = last;
+        this.writeBlocked = !(await this.canWrite(last, false));
       }
       const lastDir = await idbGet<FileSystemDirectoryHandle>('lastDir');
       if (lastDir) {
@@ -661,20 +667,34 @@ export class FileManager {
     return true;
   }
 
-  /** Re-grant the pending file handle (needs a user gesture). */
-  async reconnect() {
-    const handle = this.pendingHandle;
-    if (!handle) return;
-    const r = await handle.requestPermission?.({ mode: 'readwrite' });
-    if (r === 'granted') {
-      this.handle = handle;
-      this.pendingHandle = null;
-      this.hooks.onState();
-      this.hooks.message(`Autosave reconnected to ${handle.name}`);
+  /** Whether the browser lets the page write `handle`. `ask` shows the
+   *  browser's own prompt, which it does only during a click or a key
+   *  press (and for a moment after a picker closes); outside one the ask
+   *  fails, and the answer is no. */
+  private async canWrite(handle: FileSystemFileHandle, ask: boolean): Promise<boolean> {
+    try {
+      const state = (await handle.queryPermission?.({ mode: 'readwrite' })) ?? 'granted';
+      if (state === 'granted') return true;
+      if (!ask) return false;
+      return (await handle.requestPermission?.({ mode: 'readwrite' })) === 'granted';
+    } catch {
+      return false;
     }
   }
 
   private writeBlockedNotified = false;
+
+  /** The file cannot be written until the person allows it: said once per
+   *  refusal (the toast's Allow), and the pill keeps a Save meanwhile. */
+  private block() {
+    const was = this.writeBlocked;
+    this.writeBlocked = true;
+    if (!was) this.hooks.onState();
+    if (!this.writeBlockedNotified) {
+      this.writeBlockedNotified = true;
+      this.hooks.onSaveBlocked?.();
+    }
+  }
 
   /** The document to disk, once: a call during a write joins that write.
    *  Nothing while a rewind holds the autosave. */
@@ -695,20 +715,26 @@ export class FileManager {
       return;
     }
     if (!this.handle) return;
+    // Asked first, never found out by writing: a write without the grant
+    // would raise the browser's prompt under the person's typing (a key
+    // press counts as the gesture), where the next Enter answers it.
+    if (!(await this.canWrite(this.handle, false))) {
+      this.block();
+      return;
+    }
+    const before = this.changes;
     try {
       await this.write(this.handle);
-      this.dirty = false;
+      // Only what was written is clean (as flushPath).
+      if (this.changes === before) this.dirty = false;
+      else this.scheduleFlush();
+      this.writeBlocked = false;
       this.writeBlockedNotified = false;
       this.hooks.onState();
     } catch (e) {
-      // Chrome only shows write-permission prompts during user gestures,
-      // so a timer-driven autosave on a freshly launched file gets
-      // NotAllowedError until the user grants once. Surface it (once).
+      // The grant went between the question and the write.
       if ((e as DOMException)?.name === 'NotAllowedError') {
-        if (!this.writeBlockedNotified) {
-          this.writeBlockedNotified = true;
-          this.hooks.onSaveBlocked?.();
-        }
+        this.block();
       } else {
         console.warn('Autosave failed', e);
       }
@@ -799,7 +825,7 @@ export class FileManager {
       return false;
     }
     this.handle = null;
-    this.pendingHandle = null;
+    this.writeBlocked = false;
     this.dir = null;
     this.root = dirname(reply.path);
     this.name = reply.name ?? basename(reply.path);
@@ -830,7 +856,7 @@ export class FileManager {
       return false;
     }
     this.handle = null;
-    this.pendingHandle = null;
+    this.writeBlocked = false;
     this.dir = null;
     this.path = saved.path ?? path;
     this.root = dirname(this.path);
@@ -925,15 +951,23 @@ export class FileManager {
     }
   }
 
-  /** Grant write access to the current file (call from a user gesture). */
-  async grantWrite() {
-    if (!this.handle) return;
-    const r = await this.handle.requestPermission?.({ mode: 'readwrite' });
-    if (r === 'granted') {
-      this.writeBlockedNotified = false;
-      await this.flush();
-      this.hooks.message(`Saving to ${this.name}`);
+  /** The person's OK to write the document's file, asked of the browser
+   *  (its own prompt; call from a click or a key press), and what is
+   *  unsaved written at once. False when they said no, and the pill's Save
+   *  and ⌘S ask again. */
+  async grantWrite(): Promise<boolean> {
+    if (!this.handle) return false;
+    if (!(await this.canWrite(this.handle, true))) {
+      this.writeBlocked = true;
+      this.hooks.onState();
+      this.hooks.message(`${this.name} is not being saved — Save or ⌘S asks again`);
+      return false;
     }
+    this.writeBlocked = false;
+    this.writeBlockedNotified = false;
+    this.hooks.onState();
+    await this.flush();
+    return true;
   }
 
   /** A file's contents as the document text the page edits: a notebook's
@@ -971,7 +1005,7 @@ export class FileManager {
 
   newDoc() {
     this.handle = null;
-    this.pendingHandle = null;
+    this.writeBlocked = false;
     this.path = null; // root stays: the session keeps its folder
     this.workbook = null;
     this.name = DEFAULT_DOC_NAME;
@@ -993,7 +1027,9 @@ export class FileManager {
     }
     try {
       const [handle] = await window.showOpenFilePicker!({ types: PY_TYPE });
-      await this.loadHandle(handle);
+      // The picker's click is still the gesture: ask to write now, in the
+      // same breath as opening, rather than at the first edit.
+      await this.loadHandle(handle, true);
     } catch (e) {
       if ((e as DOMException)?.name !== 'AbortError') console.warn(e);
     }
@@ -1040,7 +1076,13 @@ export class FileManager {
     return null;
   }
 
-  async loadHandle(handle: FileSystemFileHandle) {
+  /** `ask`: called from a gesture (the picker), so the browser's prompt
+   *  to write the file can show now. Without it (a launched file), or when
+   *  the person says no, the file opens all the same and onSaveBlocked
+   *  offers the grant. */
+  async loadHandle(handle: FileSystemFileHandle, ask = false) {
+    // First, while the gesture lasts.
+    const writable = await this.canWrite(handle, ask);
     const file = await handle.getFile();
     let text: string;
     try {
@@ -1056,6 +1098,7 @@ export class FileManager {
     this.handle = handle;
     this.diskModified = file.lastModified;
     this.dirty = false;
+    this.writeBlocked = !writable;
     this.writeBlockedNotified = false;
     this.hooks.onState();
     this.hooks.message(`Opened ${file.name}`);
@@ -1070,6 +1113,8 @@ export class FileManager {
     }
     this.stash();
     this.hooks.onOpened?.();
+    // Last, so its offer is the toast left standing.
+    if (!writable) this.block();
   }
 
   // ---------- recents ----------
@@ -1150,9 +1195,11 @@ export class FileManager {
       await this.attachFolder('save');
       return;
     }
-    await this.write(this.handle);
-    this.dirty = false;
-    this.hooks.onState();
+    // ⌘S and the pill's Save are gestures: the browser's prompt can show.
+    if (!(await this.grantWrite())) return;
+    if (!this.dirty) return; // the grant wrote it
+    const error = await this.writeHandle();
+    if (error !== null) this.hooks.message(`Could not save ${this.name}: ${error}`);
   }
 
   /** Rename in place (Chromium handle.move); a name typed without an
@@ -1244,8 +1291,10 @@ export class FileManager {
           await this.loadHandle(newest);
         } else {
           this.handle = await dir.getFileHandle(this.name, { create: true });
+          void idbSet('last', this.handle).catch(() => undefined);
           await this.write(this.handle);
           this.dirty = false;
+          this.writeBlocked = false;
           this.hooks.message(`${this.name} lives in ${dir.name} now`);
           void this.addRecent(this.handle, this.name);
         }
